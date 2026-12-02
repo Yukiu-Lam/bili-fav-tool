@@ -132,6 +132,7 @@ class BiliClient:
         self.csrf = cookie_value(cookie, "bili_jct")
         self.delay = max(0.0, float(delay))
         self._next_request_at = 0.0
+        self._tag_cache = {}
 
     def _throttle(self):
         """所有请求统一节流，并带抖动，避免固定频率触发风控。"""
@@ -298,7 +299,31 @@ class BiliClient:
             keys.add((item.get("id"), item.get("type")))
         return keys
 
+    def fetch_tags(self, bvid):
+        """获取单个视频的标签名称列表，结果在客户端内缓存。"""
+        if not bvid:
+            return []
+        if bvid in self._tag_cache:
+            return self._tag_cache[bvid]
+        try:
+            data = self.call("/x/tag/archive/tags", params={"bvid": bvid})
+        except ApiError:
+            data = []
+        tags = []
+        if isinstance(data, list):
+            for entry in data:
+                if isinstance(entry, dict) and entry.get("tag_name"):
+                    tags.append(entry["tag_name"])
+        self._tag_cache[bvid] = tags
+        return tags
+
     def move(self, resources, src_id, tar_id):
+        return self._transfer("/x/v3/fav/resource/move", resources, src_id, tar_id)
+
+    def copy(self, resources, src_id, tar_id):
+        return self._transfer("/x/v3/fav/resource/copy", resources, src_id, tar_id)
+
+    def _transfer(self, path, resources, src_id, tar_id):
         data = {
             "resources": ",".join("%s:%s" % (r["id"], r["type"]) for r in resources),
             "src_media_id": src_id,
@@ -307,7 +332,7 @@ class BiliClient:
             "csrf": self.csrf,
             "csrf_token": self.csrf,
         }
-        return self.call("/x/v3/fav/resource/move", data=data)
+        return self.call(path, data=data)
 
 
 # ---------------------------------------------------------------- 关键字与收藏夹
@@ -326,13 +351,54 @@ def match_keyword(item, keyword):
     return needle in title or needle in upper
 
 
-def collect_matches(client, folder_id, keyword, progress=None):
+def item_key(item):
+    return (item.get("id"), item.get("type"))
+
+
+def basic_matches(items, keyword):
     keyword = require_keyword(keyword)
-    matched = []
-    for item in client.iter_media(folder_id, progress=progress):
-        if match_keyword(item, keyword):
-            matched.append(item)
-    return matched
+    return [item for item in items if match_keyword(item, keyword)]
+
+
+def tag_candidates(items, keyword, basic):
+    """标题/UP 未命中、且有 bvid 的视频才需要查询标签。"""
+    require_keyword(keyword)
+    matched = {item_key(item) for item in basic}
+    return [
+        item for item in items
+        if item_key(item) not in matched and item.get("type") == 2 and item.get("bvid")
+    ]
+
+
+def tag_matches(client, items, keyword, basic, progress=None, should_stop=None):
+    keyword = require_keyword(keyword)
+    needle = keyword.casefold()
+    matched = {item_key(item) for item in basic}
+    candidates = tag_candidates(items, keyword, basic)
+    for index, item in enumerate(candidates, 1):
+        if should_stop and should_stop():
+            break
+        if any(needle in tag.casefold() for tag in client.fetch_tags(item.get("bvid"))):
+            matched.add(item_key(item))
+        if progress:
+            progress(index, len(candidates))
+    return [item for item in items if item_key(item) in matched]
+
+
+def collect_matches(client, folder_id, keyword, progress=None, tags=True,
+                    tag_progress=None, confirm_tags=None, should_stop=None):
+    """拉取整个收藏夹后本地匹配标题/UP；可选逐个查询标签。"""
+    keyword = require_keyword(keyword)
+    items = list(client.iter_media(folder_id, progress=progress))
+    basic = basic_matches(items, keyword)
+    if not tags:
+        return basic
+    candidates = tag_candidates(items, keyword, basic)
+    if candidates and confirm_tags and not confirm_tags(len(candidates)):
+        return basic
+    return tag_matches(
+        client, items, keyword, basic, progress=tag_progress, should_stop=should_stop
+    )
 
 
 def resolve_folder(folders, query, strict=False):
@@ -408,11 +474,11 @@ def _log_path(log_dir, action):
     return path
 
 
-def _move_batch_with_backoff(client, batch, src_id, tar_id, attempts=3):
+def _transfer_batch_with_backoff(transfer, batch, src_id, tar_id, attempts=3):
     """限流/风控时整批指数退避重试；不降级为逐条请求。"""
     for attempt in range(attempts):
         try:
-            return client.move(batch, src_id, tar_id)
+            return transfer(batch, src_id, tar_id)
         except RateLimitError:
             if attempt + 1 >= attempts:
                 raise
@@ -428,9 +494,10 @@ def _notify(callback, done, total, message):
         pass
 
 
-def run_moves(client, items, src, tar, action="move", log_dir=None, on_progress=None, verify=True):
-    """执行移动并写日志。可预期错误会记录在返回值中，不向调用方抛出。"""
+def run_transfer(client, items, src, tar, action="move", log_dir=None, on_progress=None, verify=True):
+    """执行移动/复制并写日志。可预期错误会记录在返回值中，不向调用方抛出。"""
     outcome = MoveOutcome(src, tar, action)
+    transfer = client.copy if action == "copy" else client.move
     log_dir = Path(log_dir) if log_dir else SCRIPT_DIR
     outcome.log_path = _log_path(log_dir, action)
     total = len(items)
@@ -441,7 +508,7 @@ def run_moves(client, items, src, tar, action="move", log_dir=None, on_progress=
         for start in range(0, total, MOVE_BATCH):
             batch = items[start: start + MOVE_BATCH]
             try:
-                _move_batch_with_backoff(client, batch, src["id"], tar["id"])
+                _transfer_batch_with_backoff(transfer, batch, src["id"], tar["id"])
             except KeyboardInterrupt:
                 outcome.interrupted = True
                 for item in batch:
@@ -478,35 +545,48 @@ def run_moves(client, items, src, tar, action="move", log_dir=None, on_progress=
     src_keys = tar_keys = None
     if attempted and verify:
         try:
-            _notify(on_progress, 0, 0, "正在核对源收藏夹…")
-            src_keys = client.folder_keys(
-                src["id"],
-                progress=lambda seen, total_: _notify(
-                    on_progress, 0, 0, "核对源收藏夹 %d/%s" % (seen, total_ or "?")
-                ),
-            )
-            _notify(on_progress, 0, 0, "正在核对目标收藏夹…")
-            tar_keys = client.folder_keys(
-                tar["id"],
-                progress=lambda seen, total_: _notify(
-                    on_progress, 0, 0, "核对目标收藏夹 %d/%s" % (seen, total_ or "?")
-                ),
-            )
+            if action == "copy":
+                _notify(on_progress, 0, 0, "正在核对目标收藏夹…")
+                tar_keys = client.folder_keys(
+                    tar["id"],
+                    progress=lambda seen, total_: _notify(
+                        on_progress, 0, 0, "核对目标收藏夹 %d/%s" % (seen, total_ or "?")
+                    ),
+                )
+            else:
+                _notify(on_progress, 0, 0, "正在核对源收藏夹…")
+                src_keys = client.folder_keys(
+                    src["id"],
+                    progress=lambda seen, total_: _notify(
+                        on_progress, 0, 0, "核对源收藏夹 %d/%s" % (seen, total_ or "?")
+                    ),
+                )
+                _notify(on_progress, 0, 0, "正在核对目标收藏夹…")
+                tar_keys = client.folder_keys(
+                    tar["id"],
+                    progress=lambda seen, total_: _notify(
+                        on_progress, 0, 0, "核对目标收藏夹 %d/%s" % (seen, total_ or "?")
+                    ),
+                )
             outcome.verified = True
         except KeyboardInterrupt:
             outcome.interrupted = True
             outcome.verify_error = "核对被中断"
         except BiliError as exc:
             outcome.verify_error = "核对失败：%s" % exc
-        src_keys = src_keys if outcome.verified else None
-        tar_keys = tar_keys if outcome.verified else None
+        if not outcome.verified:
+            src_keys = tar_keys = None
 
     for item, claimed, error in attempted:
-        key = (item.get("id"), item.get("type"))
-        if src_keys is not None and tar_keys is not None:
-            if key in src_keys:
-                reason = error or "核对后视频仍在源收藏夹"
-                outcome.failed.append((item, reason))
+        key = item_key(item)
+        if outcome.verified:
+            if action == "copy":
+                if key in tar_keys:
+                    outcome.succeeded.append(item)
+                else:
+                    outcome.failed.append((item, error or "核对后目标收藏夹中未找到"))
+            elif key in src_keys:
+                outcome.failed.append((item, error or "核对后视频仍在源收藏夹"))
             elif key in tar_keys:
                 outcome.succeeded.append(item)
             else:
@@ -516,7 +596,7 @@ def run_moves(client, items, src, tar, action="move", log_dir=None, on_progress=
         elif claimed:
             outcome.succeeded.append(item)
         else:
-            outcome.uncertain.append((item, error or "移动结果未确认"))
+            outcome.uncertain.append((item, error or "转移结果未确认"))
 
     try:
         _write_move_log(outcome)
@@ -617,7 +697,7 @@ def undo_from_log(client, log_path, on_progress=None, verify=True):
         if not group["items"]:
             continue
         outcomes.append(
-            run_moves(
+            run_transfer(
                 client,
                 group["items"],
                 group["tar"],
@@ -650,7 +730,10 @@ def _print_outcome(outcome):
         )
     )
     if outcome.verified:
-        print("已按 (id, type) 核对源收藏夹和目标收藏夹。")
+        if outcome.action == "copy":
+            print("已按 (id, type) 核对目标收藏夹。")
+        else:
+            print("已按 (id, type) 核对源收藏夹和目标收藏夹。")
     elif outcome.verify_error:
         print(outcome.verify_error)
     if outcome.aborted:
@@ -704,6 +787,29 @@ def cmd_folders(args):
         print("  id=%-12s %s（%s 个视频）" % (folder["id"], folder["title"], folder["count"]))
 
 
+def _console_scan_progress(seen, total):
+    if total and (seen >= total or seen % 200 == 0):
+        print("  已扫描 %d/%d" % (seen, total))
+
+
+def _console_tag_progress(done, total):
+    if done >= total or done % 20 == 0:
+        print("  标签匹配 %d/%d" % (done, total))
+
+
+def _collect_for_cli(client, folder_id, keyword, include_tags):
+    if include_tags:
+        print("标签匹配已开启：标题/UP 未命中的视频会逐个查询标签，可能较慢。")
+    return collect_matches(
+        client,
+        folder_id,
+        keyword,
+        progress=_console_scan_progress,
+        tags=include_tags,
+        tag_progress=_console_tag_progress,
+    )
+
+
 def cmd_search(args):
     keyword = require_keyword(args.keyword)
     client = BiliClient(load_cookie(), delay=args.delay)
@@ -712,11 +818,7 @@ def cmd_search(args):
     folder = resolve_folder(folders, args.folder)
     print("在收藏夹“%s”(id=%s) 中搜索关键字：%s" % (folder["title"], folder["id"], keyword))
 
-    def progress(seen, total):
-        if total and (seen >= total or seen % 200 == 0):
-            print("  已扫描 %d/%d" % (seen, total))
-
-    items = collect_matches(client, folder["id"], keyword, progress=progress)
+    items = _collect_for_cli(client, folder["id"], keyword, not args.no_tags)
     if not items:
         print("没有匹配的视频。")
         return
@@ -724,7 +826,8 @@ def cmd_search(args):
     print_media(items)
 
 
-def cmd_move(args):
+def _cmd_transfer(args, action):
+    label = "复制" if action == "copy" else "移动"
     keyword = require_keyword(args.keyword)
     client = BiliClient(load_cookie(), delay=args.delay)
     me = client.whoami()
@@ -732,17 +835,14 @@ def cmd_move(args):
     src = resolve_folder(folders, args.from_folder, strict=args.yes)
     tar = resolve_folder(folders, args.to_folder, strict=args.yes)
     if src["id"] == tar["id"]:
-        raise SystemExit("源收藏夹和目标收藏夹相同，无需移动。")
+        raise SystemExit("源收藏夹和目标收藏夹相同，无需%s。" % label)
 
     print("源收藏夹：%s (id=%s)" % (src["title"], src["id"]))
     print("目标收藏夹：%s (id=%s)" % (tar["title"], tar["id"]))
     print("关键字：%s" % keyword)
+    print("操作：%s" % ("复制（源收藏夹保留）" if action == "copy" else "移动"))
 
-    def progress(seen, total):
-        if total and (seen >= total or seen % 200 == 0):
-            print("  已扫描 %d/%d" % (seen, total))
-
-    items = collect_matches(client, src["id"], keyword, progress=progress)
+    items = _collect_for_cli(client, src["id"], keyword, not args.no_tags)
     if not items:
         print("没有匹配的视频。")
         return
@@ -756,29 +856,39 @@ def cmd_move(args):
     print_media(items)
 
     if args.dry_run:
-        print("--dry-run 模式：未执行任何移动。")
+        print("--dry-run 模式：未执行任何%s。" % label)
         return
 
     if not args.yes:
-        answer = input(
-            "确认把以上 %d 个视频从“%s”移动到“%s”？[y/N] "
-            % (len(items), src["title"], tar["title"])
-        )
+        if action == "copy":
+            prompt = "确认把以上 %d 个视频从“%s”复制到“%s”？（源收藏夹保留）[y/N] "
+        else:
+            prompt = "确认把以上 %d 个视频从“%s”移动到“%s”？[y/N] "
+        answer = input(prompt % (len(items), src["title"], tar["title"]))
         if answer.strip().lower() not in ("y", "yes"):
             print("已取消。")
             return
 
-    outcome = run_moves(
+    outcome = run_transfer(
         client,
         items,
         src,
         tar,
+        action=action,
         on_progress=lambda d, t, message: print(message),
         verify=not args.no_verify,
     )
     _print_outcome(outcome)
     if outcome.failed or outcome.uncertain or outcome.aborted or outcome.interrupted:
         sys.exit(1)
+
+
+def cmd_move(args):
+    _cmd_transfer(args, "move")
+
+
+def cmd_copy(args):
+    _cmd_transfer(args, "copy")
 
 
 def cmd_undo(args):
@@ -861,9 +971,25 @@ def non_negative_float(value):
     return number
 
 
+def _add_transfer_arguments(parser, action):
+    label = "复制" if action == "copy" else "移动"
+    parser.add_argument("--from", dest="from_folder", required=True, help="源收藏夹 id 或名称")
+    parser.add_argument("--to", dest="to_folder", required=True, help="目标收藏夹 id 或名称")
+    parser.add_argument("--keyword", required=True,
+                        help="关键字（匹配标题、UP 主名称或标签，不能为空）")
+    parser.add_argument("--dry-run", action="store_true", help="只预览，不实际%s" % label)
+    parser.add_argument("--yes", action="store_true",
+                        help="跳过确认（此时收藏夹必须使用精确名称或 id）")
+    parser.add_argument("--limit", type=non_negative_int, default=0, help="最多处理前 N 个匹配结果")
+    parser.add_argument("--delay", type=non_negative_float, default=DEFAULT_DELAY,
+                        help="请求间隔秒数（默认 %.1f，带随机抖动）" % DEFAULT_DELAY)
+    parser.add_argument("--no-tags", action="store_true", help="不匹配视频标签（默认会匹配）")
+    parser.add_argument("--no-verify", action="store_true", help="%s后不核对收藏夹状态" % label)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
-        description="B 站收藏夹整理工具：按关键字搜索并批量移动视频。",
+        description="B 站收藏夹整理工具：按关键字搜索并批量移动/复制视频。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "示例：\n"
@@ -872,6 +998,8 @@ def build_parser():
             "  python bili_fav.py search --folder 默认收藏夹 --keyword 教程\n"
             "  python bili_fav.py move --from 默认收藏夹 --to 学习 --keyword 教程 --dry-run\n"
             "  python bili_fav.py move --from 默认收藏夹 --to 学习 --keyword 教程\n"
+            "  python bili_fav.py copy --from 默认收藏夹 --to 学习 --keyword 教程 --dry-run\n"
+            "  python bili_fav.py copy --from 默认收藏夹 --to 学习 --keyword 教程\n"
             "  python bili_fav.py undo --dry-run\n"
             "  python bili_fav.py undo\n"
             "  python bili_fav.py gui\n"
@@ -888,23 +1016,20 @@ def build_parser():
 
     p_search = sub.add_parser("search", help="按关键字搜索收藏夹中的视频")
     p_search.add_argument("--folder", required=True, help="收藏夹 id 或名称")
-    p_search.add_argument("--keyword", required=True, help="关键字（匹配标题或 UP 主名称）")
+    p_search.add_argument("--keyword", required=True,
+                          help="关键字（匹配标题、UP 主名称或标签）")
+    p_search.add_argument("--no-tags", action="store_true", help="不匹配视频标签（默认会匹配）")
     p_search.add_argument("--delay", type=non_negative_float, default=DEFAULT_DELAY,
                           help="请求间隔秒数（默认 %.1f，带随机抖动）" % DEFAULT_DELAY)
     p_search.set_defaults(func=cmd_search)
 
     p_move = sub.add_parser("move", help="批量移动匹配关键字的视频")
-    p_move.add_argument("--from", dest="from_folder", required=True, help="源收藏夹 id 或名称")
-    p_move.add_argument("--to", dest="to_folder", required=True, help="目标收藏夹 id 或名称")
-    p_move.add_argument("--keyword", required=True, help="关键字（匹配标题或 UP 主名称，不能为空）")
-    p_move.add_argument("--dry-run", action="store_true", help="只预览，不实际移动")
-    p_move.add_argument("--yes", action="store_true",
-                        help="跳过确认（此时收藏夹必须使用精确名称或 id）")
-    p_move.add_argument("--limit", type=non_negative_int, default=0, help="最多处理前 N 个匹配结果")
-    p_move.add_argument("--delay", type=non_negative_float, default=DEFAULT_DELAY,
-                        help="请求间隔秒数（默认 %.1f，带随机抖动）" % DEFAULT_DELAY)
-    p_move.add_argument("--no-verify", action="store_true", help="移动后不核对收藏夹状态")
+    _add_transfer_arguments(p_move, "move")
     p_move.set_defaults(func=cmd_move)
+
+    p_copy = sub.add_parser("copy", help="批量复制匹配关键字的视频（源收藏夹保留）")
+    _add_transfer_arguments(p_copy, "copy")
+    p_copy.set_defaults(func=cmd_copy)
 
     p_undo = sub.add_parser("undo", help="按移动日志撤销上一次移动")
     p_undo.add_argument("--log", help="指定 move_log_*.jsonl；默认取最新的移动日志")

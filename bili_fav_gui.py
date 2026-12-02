@@ -92,8 +92,25 @@ class App:
         self.keyword_entry = ttk.Entry(config, textvariable=self.keyword_var)
         self.keyword_entry.grid(row=1, column=1, sticky="ew", padx=(0, 16), pady=(8, 0))
         self.keyword_entry.bind("<Return>", lambda _event: self.do_search())
+        self.tags_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(
+            config, text="同时匹配标签（较慢）", variable=self.tags_var
+        ).grid(row=1, column=2, sticky="w", pady=(8, 0))
         self.btn_search = ttk.Button(config, text="搜索匹配视频", command=self.do_search)
-        self.btn_search.grid(row=1, column=2, columnspan=2, sticky="w", pady=(8, 0))
+        self.btn_search.grid(row=1, column=3, sticky="e", pady=(8, 0))
+
+        ttk.Label(config, text="操作方式").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=(8, 0))
+        self.mode_var = tk.StringVar(value="move")
+        mode_frame = ttk.Frame(config)
+        mode_frame.grid(row=2, column=1, columnspan=3, sticky="w", pady=(8, 0))
+        ttk.Radiobutton(
+            mode_frame, text="移动到目标收藏夹", variable=self.mode_var,
+            value="move", command=self._on_mode_change,
+        ).pack(side="left")
+        ttk.Radiobutton(
+            mode_frame, text="复制到目标收藏夹（源收藏夹保留）", variable=self.mode_var,
+            value="copy", command=self._on_mode_change,
+        ).pack(side="left", padx=(16, 0))
 
         list_frame = ttk.LabelFrame(outer, text="匹配结果（默认不勾选，点击第一列切换）", padding=8)
         list_frame.pack(fill="both", expand=True)
@@ -125,7 +142,7 @@ class App:
         self.btn_select_all.pack(side="left")
         self.btn_select_none = ttk.Button(actions, text="全不选", command=lambda: self._set_all(False))
         self.btn_select_none.pack(side="left", padx=(6, 0))
-        self.btn_move = ttk.Button(actions, text="移动选中项", command=self.do_move)
+        self.btn_move = ttk.Button(actions, text="移动选中项", command=self.do_transfer)
         self.btn_move.pack(side="right")
         self.count_var = tk.StringVar(value="尚未搜索")
         ttk.Label(actions, textvariable=self.count_var, foreground="#555").pack(side="left", padx=(16, 0))
@@ -180,15 +197,19 @@ class App:
 
     def _update_actions(self):
         count = sum(1 for _item, checked in self.items.values() if checked)
+        label = "复制选中项" if self.mode_var.get() == "copy" else "移动选中项"
         if not self.busy:
             self.btn_move.config(
                 state="normal" if count else "disabled",
-                text="移动选中项（%d）" % count if count else "移动选中项",
+                text="%s（%d）" % (label, count) if count else label,
             )
             self.btn_undo.config(state="normal" if self.last_move_log else "disabled")
         self.count_var.set(
             "匹配 %d 个，已选 %d 个" % (len(self.items), count) if self.items else "尚未搜索"
         )
+
+    def _on_mode_change(self):
+        self._update_actions()
 
     def run_async(self, work, on_success, silent=False):
         def target():
@@ -406,21 +427,50 @@ class App:
             return
 
         self._clear_results()
-        self._set_busy(True, "正在搜索“%s”…" % keyword)
+        self._set_busy(True, "正在扫描“%s”…" % keyword)
         client = self.client
         folder_id = src["id"]
+        include_tags = self.tags_var.get()
 
-        def progress(seen, total):
+        def scan_progress(seen, total):
             self._post(self._set_status, "正在扫描 %d/%s…" % (seen, total or "?"))
 
-        def work():
-            return core.collect_matches(client, folder_id, keyword, progress=progress)
+        def scan():
+            return list(client.iter_media(folder_id, progress=scan_progress))
 
-        def done(items):
+        def finish(items):
             self._populate(items)
             self._set_busy(False, "在“%s”中匹配到 %d 个视频" % (src["title"], len(items)))
 
-        self.run_async(work, done)
+        def scanned(items):
+            basic = core.basic_matches(items, keyword)
+            pending = core.tag_candidates(items, keyword, basic) if include_tags else []
+            if pending:
+                estimate = int(len(pending) * max(client.delay, 0.3))
+                duration = "%d 秒" % estimate if estimate < 120 else "约 %.1f 分钟" % (estimate / 60)
+                answer = messagebox.askyesno(
+                    "标签匹配",
+                    "标题/UP 主已匹配 %d 个视频。\n"
+                    "还需为 %d 个视频逐个查询标签，预计 %s。\n\n是否继续匹配标签？"
+                    % (len(basic), len(pending), duration),
+                    parent=self.root,
+                )
+                if answer:
+                    self._set_busy(True, "正在匹配标签…")
+
+                    def tag_progress(done, total):
+                        self._post(self._set_status, "标签匹配 %d/%d…" % (done, total))
+
+                    def tag_work():
+                        return core.tag_matches(
+                            client, items, keyword, basic, progress=tag_progress
+                        )
+
+                    self.run_async(tag_work, finish)
+                    return
+            finish(basic)
+
+        self.run_async(scan, scanned)
 
     def _clear_results(self):
         self.tree.delete(*self.tree.get_children())
@@ -470,11 +520,13 @@ class App:
             self.tree.set(iid, "check", CHECKED if checked else UNCHECKED)
         self._update_actions()
 
-    # ------------------------------------------------------------ 批量移动
+    # ------------------------------------------------------------ 批量移动 / 复制
 
-    def do_move(self):
+    def do_transfer(self):
         if self.busy or not self.client:
             return
+        action = self.mode_var.get()
+        label = "复制" if action == "copy" else "移动"
         src = self._selected_folder(self.src_combo)
         tar = self._selected_folder(self.tar_combo)
         if not src or not tar:
@@ -485,30 +537,39 @@ class App:
             return
         selected = [item for item, checked in self.items.values() if checked]
         if not selected:
-            messagebox.showwarning("提示", "请先勾选要移动的视频。", parent=self.root)
+            messagebox.showwarning("提示", "请先勾选要%s的视频。" % label, parent=self.root)
             return
 
-        question = (
-            "即将把 %d 个视频\n从「%s」移动到「%s」。\n\n"
-            "移动会把这些视频从源收藏夹移除，是否继续？"
-            % (len(selected), src["title"], tar["title"])
-        )
-        if not messagebox.askyesno("确认移动", question, parent=self.root):
+        if action == "copy":
+            question = (
+                "即将把 %d 个视频\n从「%s」复制到「%s」。\n\n"
+                "源收藏夹中的视频会保留，是否继续？"
+                % (len(selected), src["title"], tar["title"])
+            )
+        else:
+            question = (
+                "即将把 %d 个视频\n从「%s」移动到「%s」。\n\n"
+                "移动会把这些视频从源收藏夹移除，是否继续？"
+                % (len(selected), src["title"], tar["title"])
+            )
+        if not messagebox.askyesno("确认%s" % label, question, parent=self.root):
             return
 
         client = self.client
-        self._set_busy(True, "正在移动…")
+        self._set_busy(True, "正在%s…" % label)
 
         def progress(_done, _total, message):
             self._post(self._set_status, message)
 
         def work():
-            return core.run_moves(client, selected, src, tar, on_progress=progress)
+            return core.run_transfer(
+                client, selected, src, tar, action=action, on_progress=progress
+            )
 
         def done(outcome):
-            if outcome.log_path:
+            if outcome.action == "move" and outcome.log_path:
                 self.last_move_log = outcome.log_path
-            if outcome.verified:
+            if outcome.action == "move" and outcome.verified:
                 moved_keys = {(item.get("id"), item.get("type")) for item in outcome.succeeded}
                 for iid, (item, _checked) in list(self.items.items()):
                     if (item.get("id"), item.get("type")) in moved_keys:
@@ -517,13 +578,14 @@ class App:
             self._set_busy(False)
             self._update_actions()
             self._refresh_folders_silently()
-            self._report_move(outcome)
+            self._report_transfer(outcome)
             if isinstance(outcome.aborted, core.AuthError):
                 self.open_cookie_dialog()
 
         self.run_async(work, done)
 
-    def _report_move(self, outcome):
+    def _report_transfer(self, outcome):
+        label = "复制" if outcome.action == "copy" else "移动"
         lines = [
             "成功 %d，失败 %d，未确认 %d，未处理 %d"
             % (
@@ -534,11 +596,15 @@ class App:
             )
         ]
         if outcome.verified:
-            lines.append("已核对源收藏夹和目标收藏夹状态。")
+            if outcome.action == "copy":
+                lines.append("已核对目标收藏夹状态。")
+            else:
+                lines.append("已核对源收藏夹和目标收藏夹状态。")
         elif outcome.verify_error:
-            lines.append(outcome.verify_error + "（列表中未删除任何行）")
+            suffix = "" if outcome.action == "copy" else "（列表中未删除任何行）"
+            lines.append(outcome.verify_error + suffix)
         else:
-            lines.append("未核对移动结果。")
+            lines.append("未核对%s结果。" % label)
         if outcome.aborted:
             lines.append("流程中止：%s" % outcome.aborted)
         if outcome.interrupted:
@@ -561,9 +627,9 @@ class App:
 
         text = "\n".join(lines)
         if outcome.failed or outcome.uncertain or outcome.aborted or outcome.interrupted:
-            messagebox.showwarning("移动结果", text, parent=self.root)
+            messagebox.showwarning("%s结果" % label, text, parent=self.root)
         else:
-            messagebox.showinfo("移动完成", text, parent=self.root)
+            messagebox.showinfo("%s完成" % label, text, parent=self.root)
 
     # ------------------------------------------------------------ 撤销
 
