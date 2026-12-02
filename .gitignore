@@ -3,3 +3,5 @@ __pycache__/
 .bilibili_cookie
 move_log_*.jsonl
 undo_log_*.jsonl
+copy_log_*.jsonl
+.bili_tag_cache.json

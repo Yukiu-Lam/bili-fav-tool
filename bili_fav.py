@@ -4,6 +4,7 @@
 
 功能：
   - 查看自己的收藏夹列表
+  - 新建收藏夹（自定义名称，可选公开或私密）
   - 按关键字搜索某个收藏夹里的视频（本地匹配标题或 UP 主名称）
   - 批量把匹配关键字的视频移动到另一个收藏夹，并在移动后核对结果
   - 记录移动日志，可按日志撤销
@@ -18,10 +19,13 @@ import os
 import random
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 
@@ -33,8 +37,14 @@ UA = (
 SCRIPT_DIR = Path(__file__).resolve().parent
 COOKIE_FILE = SCRIPT_DIR / ".bilibili_cookie"
 DEFAULT_DELAY = 0.6
+READ_DELAY = 0.3     # 只读请求（翻页、查标签）的间隔，写操作仍用 DEFAULT_DELAY
+TAG_WORKERS = 3      # 并发查标签的线程数，1 表示串行
+TAG_CACHE_FILE = SCRIPT_DIR / ".bili_tag_cache.json"
+TAG_CACHE_TTL = 7 * 24 * 3600   # 标签缓存有效期（秒）
+TAG_CACHE_LIMIT = 50000         # 标签缓存最多保留的条目数
 PAGE_SIZE = 20       # 收藏夹列表接口每页上限
 MOVE_BATCH = 20      # 单次移动请求携带的资源数量
+FOLDER_TITLE_LIMIT = 20  # B 站收藏夹名称长度上限（按 UTF-16 码元计）
 AUTH_CODES = {-101, -111}
 RATE_LIMIT_CODES = {-352, -412, -509, -799}
 
@@ -127,22 +137,30 @@ def save_cookie(cookie):
 # ---------------------------------------------------------------- HTTP 客户端
 
 class BiliClient:
-    def __init__(self, cookie, delay=DEFAULT_DELAY):
+    def __init__(self, cookie, delay=DEFAULT_DELAY, read_delay=READ_DELAY,
+                 tag_cache_path=TAG_CACHE_FILE):
         self.cookie = cookie
         self.csrf = cookie_value(cookie, "bili_jct")
+        self.mid = None               # 当前用户 mid，移动/复制接口必填
         self.delay = max(0.0, float(delay))
+        self.read_delay = max(0.0, float(read_delay))
+        self._rate_lock = threading.Lock()
         self._next_request_at = 0.0
-        self._tag_cache = {}
+        self._tag_lock = threading.Lock()
+        self._tag_cache = {}          # bvid -> (标签列表, 缓存时间戳)
+        self._tag_cache_path = Path(tag_cache_path) if tag_cache_path else None
+        self._tag_cache_loaded = False
+        self._tag_cache_dirty = False
 
-    def _throttle(self):
-        """所有请求统一节流，并带抖动，避免固定频率触发风控。"""
-        now = time.monotonic()
-        if now < self._next_request_at:
-            time.sleep(self._next_request_at - now)
-        if self.delay:
-            self._next_request_at = time.monotonic() + self.delay * random.uniform(0.75, 1.25)
-        else:
-            self._next_request_at = time.monotonic()
+    def _throttle(self, interval):
+        """所有请求共享同一条节流时间轴，并带抖动，避免固定频率触发风控。"""
+        with self._rate_lock:
+            now = time.monotonic()
+            start = max(now, self._next_request_at)
+            self._next_request_at = start + interval * random.uniform(0.75, 1.25)
+        delay = start - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
 
     @staticmethod
     def _backoff(attempt):
@@ -168,7 +186,7 @@ class BiliClient:
 
         last_error = None
         for attempt in range(attempts):
-            self._throttle()
+            self._throttle(self.delay if is_post else self.read_delay)
             request = urllib.request.Request(
                 url, data=body, headers=headers, method="POST" if is_post else "GET"
             )
@@ -232,6 +250,7 @@ class BiliClient:
         data = self.call("/x/web-interface/nav")
         if not data or not data.get("isLogin"):
             raise AuthError("Cookie 未登录或已过期，请重新运行 python bili_fav.py auth")
+        self.mid = data.get("mid") or self.mid
         return data
 
     def folders(self, mid):
@@ -249,12 +268,43 @@ class BiliClient:
             for item in items
         ]
 
-    def iter_media(self, folder_id, progress=None):
+    def create_folder(self, title, privacy=0):
+        """新建收藏夹。privacy：0 公开，1 私密。"""
+        title = normalize_folder_title(title)
+        if type(privacy) is not int or privacy not in (0, 1):
+            raise ValueError("收藏夹可见性只能是 0（公开）或 1（私密）")
+        data = self.call(
+            "/x/v3/fav/folder/add",
+            data={
+                "title": title,
+                "privacy": str(privacy),
+                "csrf": self.csrf,
+                "csrf_token": self.csrf,
+            },
+        )
+        folder_id = data.get("id") if isinstance(data, dict) else None
+        invalid_id = (
+            folder_id is None
+            or folder_id == 0
+            or (isinstance(folder_id, str) and not folder_id.strip())
+        )
+        if invalid_id:
+            raise NetworkError("创建收藏夹后接口未返回 id：%s" % str(data)[:200])
+        return {
+            "id": folder_id,
+            "title": (data.get("title") or title) if isinstance(data, dict) else title,
+            "count": 0,
+            "privacy": privacy,
+        }
+
+    def iter_media(self, folder_id, progress=None, should_stop=None):
         """分页遍历整个收藏夹，不向服务端下发 keyword，保证本地匹配（含 UP 名）不漏。"""
         page = 1
         seen = 0
         total = None
         while True:
+            if should_stop and should_stop():
+                return
             data = self.call(
                 "/x/v3/fav/resource/list",
                 params={
@@ -299,22 +349,79 @@ class BiliClient:
             keys.add((item.get("id"), item.get("type")))
         return keys
 
+    def _load_tag_cache(self):
+        """按需加载磁盘标签缓存，跳过已过期的条目。"""
+        with self._tag_lock:
+            if self._tag_cache_loaded:
+                return
+            self._tag_cache_loaded = True
+            if not self._tag_cache_path or not self._tag_cache_path.exists():
+                return
+            try:
+                payload = json.loads(self._tag_cache_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return
+            entries = payload.get("entries") if isinstance(payload, dict) else None
+            if not isinstance(entries, dict):
+                return
+            now = time.time()
+            for bvid, entry in entries.items():
+                if not isinstance(entry, dict):
+                    continue
+                tags = entry.get("tags")
+                cached_at = entry.get("ts")
+                if not isinstance(tags, list) or not isinstance(cached_at, (int, float)):
+                    continue
+                if now - cached_at > TAG_CACHE_TTL:
+                    continue
+                self._tag_cache[bvid] = ([str(tag) for tag in tags], cached_at)
+
+    def flush_tag_cache(self):
+        """把本次查询到的标签写回磁盘，下次搜索直接复用，不再请求接口。"""
+        if not self._tag_cache_path:
+            return
+        with self._tag_lock:
+            if not self._tag_cache_dirty:
+                return
+            entries = {
+                bvid: {"tags": tags, "ts": cached_at}
+                for bvid, (tags, cached_at) in self._tag_cache.items()
+            }
+            if len(entries) > TAG_CACHE_LIMIT:
+                newest = sorted(entries.items(), key=lambda pair: pair[1]["ts"], reverse=True)
+                entries = dict(newest[:TAG_CACHE_LIMIT])
+            try:
+                self._tag_cache_path.write_text(
+                    json.dumps({"version": 1, "entries": entries}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except OSError:
+                return
+            self._tag_cache_dirty = False
+
     def fetch_tags(self, bvid):
-        """获取单个视频的标签名称列表，结果在客户端内缓存。"""
+        """获取单个视频的标签名称列表，先查内存/磁盘缓存，未命中才请求接口。"""
         if not bvid:
             return []
-        if bvid in self._tag_cache:
-            return self._tag_cache[bvid]
+        self._load_tag_cache()
+        with self._tag_lock:
+            cached = self._tag_cache.get(bvid)
+        if cached is not None:
+            return cached[0]
         try:
             data = self.call("/x/tag/archive/tags", params={"bvid": bvid})
         except ApiError:
-            data = []
+            # 没有标签或参数不合法时接口会返回错误码，按“无标签”处理；
+            # 但不写入缓存，避免一次瞬时失败被永久记住。
+            return []
         tags = []
         if isinstance(data, list):
             for entry in data:
                 if isinstance(entry, dict) and entry.get("tag_name"):
                     tags.append(entry["tag_name"])
-        self._tag_cache[bvid] = tags
+        with self._tag_lock:
+            self._tag_cache[bvid] = (tags, time.time())
+            self._tag_cache_dirty = True
         return tags
 
     def move(self, resources, src_id, tar_id):
@@ -324,10 +431,13 @@ class BiliClient:
         return self._transfer("/x/v3/fav/resource/copy", resources, src_id, tar_id)
 
     def _transfer(self, path, resources, src_id, tar_id):
+        if self.mid is None:
+            raise BiliError("缺少当前用户 mid，无法执行移动/复制（请先验证登录）")
         data = {
             "resources": ",".join("%s:%s" % (r["id"], r["type"]) for r in resources),
             "src_media_id": src_id,
             "tar_media_id": tar_id,
+            "mid": self.mid,
             "platform": "web",
             "csrf": self.csrf,
             "csrf_token": self.csrf,
@@ -341,6 +451,29 @@ def require_keyword(keyword):
     value = (keyword or "").strip()
     if not value:
         raise ValueError("关键字不能为空")
+    return value
+
+
+def title_width(value):
+    """按 UTF-16 码元计数，与 B 站网页端的名称长度口径保持一致。"""
+    return sum(2 if ord(ch) > 0xFFFF else 1 for ch in value)
+
+
+def normalize_folder_title(title):
+    # 换行/制表符等空白统一换成空格，其余控制字符和格式字符直接丢弃。
+    cleaned = "".join(
+        " " if ch.isspace() else ch
+        for ch in (title or "")
+        if ch.isspace() or ch.isprintable()
+    )
+    value = cleaned.strip()
+    if not value:
+        raise ValueError("收藏夹名称不能为空")
+    width = title_width(value)
+    if width > FOLDER_TITLE_LIMIT:
+        raise ValueError(
+            "收藏夹名称最多 %d 个字符，当前 %d 个" % (FOLDER_TITLE_LIMIT, width)
+        )
     return value
 
 
@@ -370,26 +503,83 @@ def tag_candidates(items, keyword, basic):
     ]
 
 
-def tag_matches(client, items, keyword, basic, progress=None, should_stop=None):
+def _check_tags(client, candidates, needle, matched, progress=None,
+                should_stop=None, workers=1):
+    """查询候选视频的标签并写入 matched。
+
+    并发查询时若触发限流，会自动降级为单线程重试剩余候选；再次限流才向上抛出。
+    """
+    total = len(candidates)
+    queue = deque(candidates)
+    inflight = {}
+    done = 0
+    degraded = workers <= 1
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        while queue or inflight:
+            if should_stop and should_stop():
+                break
+            while queue and len(inflight) < (1 if degraded else workers):
+                item = queue.popleft()
+                inflight[pool.submit(client.fetch_tags, item.get("bvid"))] = item
+            if not inflight:
+                break
+            finished, _ = wait(list(inflight), return_when=FIRST_COMPLETED)
+            rate_limited = None
+            for future in finished:
+                if future not in inflight:
+                    continue
+                item = inflight.pop(future)
+                try:
+                    tags = future.result()
+                except AuthError:
+                    raise
+                except RateLimitError as exc:
+                    rate_limited = exc
+                    queue.appendleft(item)
+                    for other in list(inflight):
+                        other.cancel()
+                        queue.appendleft(inflight.pop(other))
+                    break
+                except BiliError:
+                    tags = []   # 其他可预期错误按“无标签”处理，不影响整体匹配
+                if any(needle in tag.casefold() for tag in tags):
+                    matched.add(item_key(item))
+                done += 1
+                if progress:
+                    progress(done, total)
+            if rate_limited is not None:
+                if degraded:
+                    raise rate_limited
+                degraded = True
+    finally:
+        pool.shutdown(wait=True)
+
+
+def tag_matches(client, items, keyword, basic, progress=None, should_stop=None,
+                workers=1):
     keyword = require_keyword(keyword)
     needle = keyword.casefold()
     matched = {item_key(item) for item in basic}
     candidates = tag_candidates(items, keyword, basic)
-    for index, item in enumerate(candidates, 1):
-        if should_stop and should_stop():
-            break
-        if any(needle in tag.casefold() for tag in client.fetch_tags(item.get("bvid"))):
-            matched.add(item_key(item))
-        if progress:
-            progress(index, len(candidates))
+    workers = max(1, int(workers or 1))
+    try:
+        if candidates:
+            _check_tags(
+                client, candidates, needle, matched,
+                progress=progress, should_stop=should_stop, workers=workers,
+            )
+    finally:
+        client.flush_tag_cache()
     return [item for item in items if item_key(item) in matched]
 
 
 def collect_matches(client, folder_id, keyword, progress=None, tags=True,
-                    tag_progress=None, confirm_tags=None, should_stop=None):
+                    tag_progress=None, confirm_tags=None, should_stop=None,
+                    workers=1):
     """拉取整个收藏夹后本地匹配标题/UP；可选逐个查询标签。"""
     keyword = require_keyword(keyword)
-    items = list(client.iter_media(folder_id, progress=progress))
+    items = list(client.iter_media(folder_id, progress=progress, should_stop=should_stop))
     basic = basic_matches(items, keyword)
     if not tags:
         return basic
@@ -397,7 +587,8 @@ def collect_matches(client, folder_id, keyword, progress=None, tags=True,
     if candidates and confirm_tags and not confirm_tags(len(candidates)):
         return basic
     return tag_matches(
-        client, items, keyword, basic, progress=tag_progress, should_stop=should_stop
+        client, items, keyword, basic, progress=tag_progress,
+        should_stop=should_stop, workers=workers,
     )
 
 
@@ -787,6 +978,24 @@ def cmd_folders(args):
         print("  id=%-12s %s（%s 个视频）" % (folder["id"], folder["title"], folder["count"]))
 
 
+def cmd_newfolder(args):
+    title = normalize_folder_title(args.title)
+    privacy = 1 if args.private else 0
+    client = BiliClient(load_cookie(), delay=args.delay)
+    me = client.whoami()
+    for folder in client.folders(me["mid"]):
+        if folder["title"] == title:
+            raise ValueError(
+                "已存在同名收藏夹“%s”（id=%s），请换一个名称。" % (title, folder["id"])
+            )
+    folder = client.create_folder(title, privacy)
+    print("账号：%s（UID %s）" % (me.get("uname", "?"), me.get("mid")))
+    print(
+        "已创建%s收藏夹：%s（id=%s）"
+        % ("私密" if privacy else "公开", folder["title"], folder["id"])
+    )
+
+
 def _console_scan_progress(seen, total):
     if total and (seen >= total or seen % 200 == 0):
         print("  已扫描 %d/%d" % (seen, total))
@@ -797,9 +1006,12 @@ def _console_tag_progress(done, total):
         print("  标签匹配 %d/%d" % (done, total))
 
 
-def _collect_for_cli(client, folder_id, keyword, include_tags):
+def _collect_for_cli(client, folder_id, keyword, include_tags, tag_workers=TAG_WORKERS):
     if include_tags:
-        print("标签匹配已开启：标题/UP 未命中的视频会逐个查询标签，可能较慢。")
+        print(
+            "标签匹配已开启：标题/UP 未命中的视频会查询标签（%d 线程并发，已缓存的直接跳过）。"
+            % tag_workers
+        )
     return collect_matches(
         client,
         folder_id,
@@ -807,18 +1019,19 @@ def _collect_for_cli(client, folder_id, keyword, include_tags):
         progress=_console_scan_progress,
         tags=include_tags,
         tag_progress=_console_tag_progress,
+        workers=tag_workers,
     )
 
 
 def cmd_search(args):
     keyword = require_keyword(args.keyword)
-    client = BiliClient(load_cookie(), delay=args.delay)
+    client = BiliClient(load_cookie(), delay=args.delay, read_delay=args.read_delay)
     me = client.whoami()
     folders = client.folders(me["mid"])
     folder = resolve_folder(folders, args.folder)
     print("在收藏夹“%s”(id=%s) 中搜索关键字：%s" % (folder["title"], folder["id"], keyword))
 
-    items = _collect_for_cli(client, folder["id"], keyword, not args.no_tags)
+    items = _collect_for_cli(client, folder["id"], keyword, not args.no_tags, args.tag_workers)
     if not items:
         print("没有匹配的视频。")
         return
@@ -829,7 +1042,7 @@ def cmd_search(args):
 def _cmd_transfer(args, action):
     label = "复制" if action == "copy" else "移动"
     keyword = require_keyword(args.keyword)
-    client = BiliClient(load_cookie(), delay=args.delay)
+    client = BiliClient(load_cookie(), delay=args.delay, read_delay=args.read_delay)
     me = client.whoami()
     folders = client.folders(me["mid"])
     src = resolve_folder(folders, args.from_folder, strict=args.yes)
@@ -842,7 +1055,7 @@ def _cmd_transfer(args, action):
     print("关键字：%s" % keyword)
     print("操作：%s" % ("复制（源收藏夹保留）" if action == "copy" else "移动"))
 
-    items = _collect_for_cli(client, src["id"], keyword, not args.no_tags)
+    items = _collect_for_cli(client, src["id"], keyword, not args.no_tags, args.tag_workers)
     if not items:
         print("没有匹配的视频。")
         return
@@ -971,6 +1184,14 @@ def non_negative_float(value):
     return number
 
 
+def _add_tag_arguments(parser):
+    parser.add_argument("--no-tags", action="store_true", help="不匹配视频标签（默认会匹配）")
+    parser.add_argument("--read-delay", type=non_negative_float, default=READ_DELAY,
+                        help="只读请求（翻页、查标签）的间隔秒数（默认 %.2f）" % READ_DELAY)
+    parser.add_argument("--tag-workers", type=non_negative_int, default=TAG_WORKERS,
+                        help="并发查标签的线程数，1 表示串行（默认 %d）" % TAG_WORKERS)
+
+
 def _add_transfer_arguments(parser, action):
     label = "复制" if action == "copy" else "移动"
     parser.add_argument("--from", dest="from_folder", required=True, help="源收藏夹 id 或名称")
@@ -982,8 +1203,8 @@ def _add_transfer_arguments(parser, action):
                         help="跳过确认（此时收藏夹必须使用精确名称或 id）")
     parser.add_argument("--limit", type=non_negative_int, default=0, help="最多处理前 N 个匹配结果")
     parser.add_argument("--delay", type=non_negative_float, default=DEFAULT_DELAY,
-                        help="请求间隔秒数（默认 %.1f，带随机抖动）" % DEFAULT_DELAY)
-    parser.add_argument("--no-tags", action="store_true", help="不匹配视频标签（默认会匹配）")
+                        help="写操作请求间隔秒数（默认 %.1f，带随机抖动）" % DEFAULT_DELAY)
+    _add_tag_arguments(parser)
     parser.add_argument("--no-verify", action="store_true", help="%s后不核对收藏夹状态" % label)
 
 
@@ -995,6 +1216,8 @@ def build_parser():
             "示例：\n"
             "  python bili_fav.py auth\n"
             "  python bili_fav.py folders\n"
+            "  python bili_fav.py newfolder --title 学习资料\n"
+            "  python bili_fav.py newfolder --title 学习资料 --private\n"
             "  python bili_fav.py search --folder 默认收藏夹 --keyword 教程\n"
             "  python bili_fav.py move --from 默认收藏夹 --to 学习 --keyword 教程 --dry-run\n"
             "  python bili_fav.py move --from 默认收藏夹 --to 学习 --keyword 教程\n"
@@ -1014,13 +1237,22 @@ def build_parser():
     p_folders = sub.add_parser("folders", help="列出全部收藏夹")
     p_folders.set_defaults(func=cmd_folders)
 
+    p_newfolder = sub.add_parser("newfolder", help="新建收藏夹（自定义名称与公开/私密）")
+    p_newfolder.add_argument("--title", required=True,
+                             help="收藏夹名称（最多 %d 个字符）" % FOLDER_TITLE_LIMIT)
+    p_newfolder.add_argument("--private", action="store_true",
+                             help="创建为私密收藏夹（默认公开）")
+    p_newfolder.add_argument("--delay", type=non_negative_float, default=DEFAULT_DELAY,
+                             help="请求间隔秒数（默认 %.1f，带随机抖动）" % DEFAULT_DELAY)
+    p_newfolder.set_defaults(func=cmd_newfolder)
+
     p_search = sub.add_parser("search", help="按关键字搜索收藏夹中的视频")
     p_search.add_argument("--folder", required=True, help="收藏夹 id 或名称")
     p_search.add_argument("--keyword", required=True,
                           help="关键字（匹配标题、UP 主名称或标签）")
-    p_search.add_argument("--no-tags", action="store_true", help="不匹配视频标签（默认会匹配）")
+    _add_tag_arguments(p_search)
     p_search.add_argument("--delay", type=non_negative_float, default=DEFAULT_DELAY,
-                          help="请求间隔秒数（默认 %.1f，带随机抖动）" % DEFAULT_DELAY)
+                          help="写操作请求间隔秒数（默认 %.1f，带随机抖动）" % DEFAULT_DELAY)
     p_search.set_defaults(func=cmd_search)
 
     p_move = sub.add_parser("move", help="批量移动匹配关键字的视频")

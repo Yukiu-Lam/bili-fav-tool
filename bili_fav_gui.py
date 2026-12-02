@@ -21,6 +21,10 @@ CHECKED = "☑"
 UNCHECKED = "☐"
 
 
+class Cancelled(Exception):
+    """用户在界面上主动取消当前操作。"""
+
+
 def enable_dpi_awareness():
     if sys.platform == "win32":
         try:
@@ -41,6 +45,7 @@ class App:
         self.folder_by_display = {}
         self.items = {}  # treeview iid -> (media dict, checked)
         self.busy = False
+        self.cancel_event = threading.Event()
         self.queue = queue.Queue()
         self.last_move_log = None
 
@@ -72,6 +77,10 @@ class App:
         self.btn_auth.pack(side="right")
         self.btn_refresh = ttk.Button(header, text="刷新收藏夹", command=self.load_account)
         self.btn_refresh.pack(side="right", padx=(0, 8))
+        self.btn_new_folder = ttk.Button(
+            header, text="新建收藏夹", command=self.open_new_folder_dialog
+        )
+        self.btn_new_folder.pack(side="right", padx=(0, 8))
         self.btn_undo = ttk.Button(header, text="撤销上次移动", command=self.do_undo, state="disabled")
         self.btn_undo.pack(side="right", padx=(0, 8))
 
@@ -93,11 +102,19 @@ class App:
         self.keyword_entry.grid(row=1, column=1, sticky="ew", padx=(0, 16), pady=(8, 0))
         self.keyword_entry.bind("<Return>", lambda _event: self.do_search())
         self.tags_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(
-            config, text="同时匹配标签（较慢）", variable=self.tags_var
-        ).grid(row=1, column=2, sticky="w", pady=(8, 0))
+        self.tag_workers_var = tk.BooleanVar(value=True)
         self.btn_search = ttk.Button(config, text="搜索匹配视频", command=self.do_search)
         self.btn_search.grid(row=1, column=3, sticky="e", pady=(8, 0))
+
+        opts = ttk.Frame(config)
+        opts.grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(
+            opts, text="同时匹配标签（较慢）", variable=self.tags_var
+        ).pack(side="left")
+        ttk.Checkbutton(
+            opts, text="并发查询标签（%d 线程，可能触发限流）" % core.TAG_WORKERS,
+            variable=self.tag_workers_var,
+        ).pack(side="left", padx=(16, 0))
 
         ttk.Label(config, text="操作方式").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=(8, 0))
         self.mode_var = tk.StringVar(value="move")
@@ -144,6 +161,10 @@ class App:
         self.btn_select_none.pack(side="left", padx=(6, 0))
         self.btn_move = ttk.Button(actions, text="移动选中项", command=self.do_transfer)
         self.btn_move.pack(side="right")
+        self.btn_cancel = ttk.Button(
+            actions, text="取消当前操作", command=self.cancel_current, state="disabled"
+        )
+        self.btn_cancel.pack(side="right", padx=(0, 8))
         self.count_var = tk.StringVar(value="尚未搜索")
         ttk.Label(actions, textvariable=self.count_var, foreground="#555").pack(side="left", padx=(16, 0))
 
@@ -178,15 +199,21 @@ class App:
     def _set_status(self, message):
         self.status_var.set(message)
 
-    def _set_busy(self, busy, message=None):
+    def _set_busy(self, busy, message=None, cancellable=False):
+        was_busy = self.busy
         self.busy = busy
+        if busy and not was_busy:
+            self.cancel_event = threading.Event()
         state = "disabled" if busy else "normal"
-        for button in (self.btn_auth, self.btn_refresh, self.btn_search,
+        for button in (self.btn_auth, self.btn_refresh, self.btn_new_folder, self.btn_search,
                        self.btn_select_all, self.btn_select_none):
             button.config(state=state)
         if busy:
             self.btn_move.config(state="disabled")
             self.btn_undo.config(state="disabled")
+            self.btn_cancel.config(state="normal" if cancellable else "disabled")
+        else:
+            self.btn_cancel.config(state="disabled")
         self.keyword_entry.config(state=state)
         combo_state = "disabled" if busy else "readonly"
         self.src_combo.config(state=combo_state)
@@ -194,6 +221,16 @@ class App:
         if message:
             self._set_status(message)
         self._update_actions()
+
+    def cancel_current(self):
+        if not self.busy:
+            return
+        self.cancel_event.set()
+        self.btn_cancel.config(state="disabled")
+        self._set_status("正在取消，等待当前请求结束…")
+
+    def _on_cancelled(self):
+        self._set_busy(False, "已取消当前操作")
 
     def _update_actions(self):
         count = sum(1 for _item, checked in self.items.values() if checked)
@@ -215,6 +252,8 @@ class App:
         def target():
             try:
                 result = work()
+            except Cancelled:
+                self._post(self._on_cancelled)
             except core.AuthError as exc:
                 self._post(self._on_error, str(exc), True, silent)
             except core.BiliError as exc:
@@ -311,6 +350,120 @@ class App:
             return client.folders(mid)
 
         self.run_async(work, lambda folders: self._apply_folders(folders, preserve=True), silent=True)
+
+    def _refresh_folders_select(self, folder_id):
+        """刷新收藏夹列表，并把指定 id 的收藏夹设为目标收藏夹。"""
+        if not self.client or not self.mid:
+            self._set_busy(False)
+            return
+        client = self.client
+        mid = self.mid
+
+        def work():
+            return client.folders(mid)
+
+        def apply(folders):
+            self._apply_folders(folders, preserve=True)
+            for display, folder in self.folder_by_display.items():
+                if str(folder["id"]) == str(folder_id):
+                    self.tar_combo.set(display)
+                    self._set_busy(False, "已创建收藏夹并设为目标收藏夹")
+                    return
+            self._set_busy(False, "已创建收藏夹")
+
+        self._set_busy(True, "正在刷新收藏夹列表…")
+        self.run_async(work, apply, silent=True)
+
+    def open_new_folder_dialog(self):
+        if not self.client or not self.mid:
+            messagebox.showinfo("提示", "请先完成登录。", parent=self.root)
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title("新建收藏夹")
+        win.transient(self.root)
+        win.grab_set()
+        win.resizable(False, False)
+
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        ttk.Label(
+            frame, text="收藏夹名称（最多 %d 个字符）：" % core.FOLDER_TITLE_LIMIT
+        ).pack(anchor="w")
+        title_var = tk.StringVar()
+        entry = ttk.Entry(frame, textvariable=title_var, width=44)
+        entry.pack(fill="x", pady=(4, 10))
+        entry.focus_set()
+
+        privacy_var = tk.StringVar(value="0")
+        radios = ttk.Frame(frame)
+        radios.pack(fill="x")
+        ttk.Label(radios, text="可见性：").pack(side="left")
+        ttk.Radiobutton(
+            radios, text="公开", variable=privacy_var, value="0"
+        ).pack(side="left")
+        ttk.Radiobutton(
+            radios, text="私密（仅自己可见）", variable=privacy_var, value="1"
+        ).pack(side="left", padx=(12, 0))
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(12, 0))
+        status = tk.StringVar(value="")
+        ttk.Label(buttons, textvariable=status, foreground="#c01c28").pack(side="left")
+
+        def create():
+            try:
+                title = core.normalize_folder_title(title_var.get())
+            except ValueError as exc:
+                status.set(str(exc))
+                return
+            if any(folder["title"] == title for folder in self.folders):
+                status.set("已存在同名收藏夹，请换一个名称")
+                return
+            privacy = 1 if privacy_var.get() == "1" else 0
+            btn_create.config(state="disabled")
+            btn_cancel.config(state="disabled")
+            win.protocol("WM_DELETE_WINDOW", lambda: None)
+            status.set("正在创建…")
+            self._set_busy(True, "正在创建收藏夹「%s」…" % title)
+            client = self.client
+
+            def work():
+                return client.create_folder(title, privacy)
+
+            def done(folder):
+                if win.winfo_exists():
+                    win.destroy()
+                self._set_status("已创建收藏夹「%s」，正在刷新列表…" % folder["title"])
+                self._refresh_folders_select(folder["id"])
+
+            def failed(message):
+                self._set_busy(False)
+                if win.winfo_exists():
+                    btn_create.config(state="normal")
+                    btn_cancel.config(state="normal")
+                    win.protocol("WM_DELETE_WINDOW", win.destroy)
+                    status.set(message)
+                else:
+                    self._set_status(message)
+
+            def target():
+                try:
+                    result = work()
+                except (core.BiliError, ValueError) as exc:
+                    self._post(failed, str(exc))
+                except Exception as exc:
+                    self._post(failed, "创建失败：%s" % exc)
+                else:
+                    self._post(done, result)
+
+            threading.Thread(target=target, daemon=True).start()
+
+        btn_cancel = ttk.Button(buttons, text="取消", command=win.destroy)
+        btn_cancel.pack(side="right")
+        btn_create = ttk.Button(buttons, text="创建", command=create)
+        btn_create.pack(side="right", padx=(0, 8))
 
     def open_cookie_dialog(self):
         win = tk.Toplevel(self.root)
@@ -427,43 +580,57 @@ class App:
             return
 
         self._clear_results()
-        self._set_busy(True, "正在扫描“%s”…" % keyword)
+        self._set_busy(True, "正在扫描“%s”…" % keyword, cancellable=True)
         client = self.client
         folder_id = src["id"]
         include_tags = self.tags_var.get()
+        tag_workers = core.TAG_WORKERS if self.tag_workers_var.get() else 1
+        cancel = self.cancel_event
 
         def scan_progress(seen, total):
             self._post(self._set_status, "正在扫描 %d/%s…" % (seen, total or "?"))
 
         def scan():
-            return list(client.iter_media(folder_id, progress=scan_progress))
+            return list(client.iter_media(
+                folder_id, progress=scan_progress, should_stop=cancel.is_set
+            ))
 
         def finish(items):
             self._populate(items)
-            self._set_busy(False, "在“%s”中匹配到 %d 个视频" % (src["title"], len(items)))
+            if cancel.is_set():
+                self._set_busy(False, "已取消，仅显示已完成的 %d 个匹配" % len(items))
+            else:
+                self._set_busy(False, "在“%s”中匹配到 %d 个视频" % (src["title"], len(items)))
 
         def scanned(items):
+            if cancel.is_set():
+                finish(items)
+                return
             basic = core.basic_matches(items, keyword)
             pending = core.tag_candidates(items, keyword, basic) if include_tags else []
             if pending:
-                estimate = int(len(pending) * max(client.delay, 0.3))
-                duration = "%d 秒" % estimate if estimate < 120 else "约 %.1f 分钟" % (estimate / 60)
+                seconds = int(len(pending) * max(client.read_delay, 0.05) + 1)
+                if seconds < 120:
+                    duration = "%d 秒" % seconds
+                else:
+                    duration = "约 %.1f 分钟" % (seconds / 60.0)
                 answer = messagebox.askyesno(
                     "标签匹配",
                     "标题/UP 主已匹配 %d 个视频。\n"
-                    "还需为 %d 个视频逐个查询标签，预计 %s。\n\n是否继续匹配标签？"
+                    "还需为 %d 个视频查询标签（已缓存的会跳过），预计 %s。\n\n是否继续匹配标签？"
                     % (len(basic), len(pending), duration),
                     parent=self.root,
                 )
                 if answer:
-                    self._set_busy(True, "正在匹配标签…")
+                    self._set_busy(True, "正在匹配标签…", cancellable=True)
 
                     def tag_progress(done, total):
                         self._post(self._set_status, "标签匹配 %d/%d…" % (done, total))
 
                     def tag_work():
                         return core.tag_matches(
-                            client, items, keyword, basic, progress=tag_progress
+                            client, items, keyword, basic, progress=tag_progress,
+                            should_stop=cancel.is_set, workers=tag_workers,
                         )
 
                     self.run_async(tag_work, finish)
