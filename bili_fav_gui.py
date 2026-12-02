@@ -1,0 +1,634 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""B 站收藏夹整理工具的图形界面。
+
+用法：
+  python bili_fav_gui.py
+  或 python bili_fav.py gui
+
+复用 bili_fav.py 中的登录、搜索、移动与日志逻辑，仅依赖 Python 标准库 tkinter。
+"""
+
+import queue
+import sys
+import threading
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+import bili_fav as core
+
+CHECKED = "☑"
+UNCHECKED = "☐"
+
+
+def enable_dpi_awareness():
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.client = None
+        self.cookie = ""
+        self.mid = None
+        self.folders = []
+        self.folder_by_display = {}
+        self.items = {}  # treeview iid -> (media dict, checked)
+        self.busy = False
+        self.queue = queue.Queue()
+        self.last_move_log = None
+
+        self.root.title("B 站收藏夹整理工具")
+        self.root.geometry("1080x700")
+        self.root.minsize(900, 560)
+        self.root.option_add("*Font", "{Microsoft YaHei UI} 9")
+
+        self._build_widgets()
+        self._set_busy(True, "正在读取本地凭证…")
+        self.root.after(50, self._poll_queue)
+        self.root.after(100, self.load_account)
+
+    # ------------------------------------------------------------ 界面搭建
+
+    def _build_widgets(self):
+        style = ttk.Style()
+        style.configure("Treeview", rowheight=26)
+
+        outer = ttk.Frame(self.root, padding=12)
+        outer.pack(fill="both", expand=True)
+
+        header = ttk.Frame(outer)
+        header.pack(fill="x")
+        self.account_var = tk.StringVar(value="未登录")
+        ttk.Label(header, text="账号：").pack(side="left")
+        ttk.Label(header, textvariable=self.account_var, foreground="#1a5fb4").pack(side="left")
+        self.btn_auth = ttk.Button(header, text="登录 / 更新凭证", command=self.open_cookie_dialog)
+        self.btn_auth.pack(side="right")
+        self.btn_refresh = ttk.Button(header, text="刷新收藏夹", command=self.load_account)
+        self.btn_refresh.pack(side="right", padx=(0, 8))
+        self.btn_undo = ttk.Button(header, text="撤销上次移动", command=self.do_undo, state="disabled")
+        self.btn_undo.pack(side="right", padx=(0, 8))
+
+        config = ttk.LabelFrame(outer, text="整理设置", padding=10)
+        config.pack(fill="x", pady=(10, 8))
+        config.columnconfigure(1, weight=1)
+        config.columnconfigure(3, weight=1)
+
+        ttk.Label(config, text="源收藏夹").grid(row=0, column=0, sticky="w", padx=(0, 6))
+        self.src_combo = ttk.Combobox(config, state="readonly")
+        self.src_combo.grid(row=0, column=1, sticky="ew", padx=(0, 16))
+        ttk.Label(config, text="目标收藏夹").grid(row=0, column=2, sticky="w", padx=(0, 6))
+        self.tar_combo = ttk.Combobox(config, state="readonly")
+        self.tar_combo.grid(row=0, column=3, sticky="ew")
+
+        ttk.Label(config, text="关键字").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=(8, 0))
+        self.keyword_var = tk.StringVar()
+        self.keyword_entry = ttk.Entry(config, textvariable=self.keyword_var)
+        self.keyword_entry.grid(row=1, column=1, sticky="ew", padx=(0, 16), pady=(8, 0))
+        self.keyword_entry.bind("<Return>", lambda _event: self.do_search())
+        self.btn_search = ttk.Button(config, text="搜索匹配视频", command=self.do_search)
+        self.btn_search.grid(row=1, column=2, columnspan=2, sticky="w", pady=(8, 0))
+
+        list_frame = ttk.LabelFrame(outer, text="匹配结果（默认不勾选，点击第一列切换）", padding=8)
+        list_frame.pack(fill="both", expand=True)
+
+        columns = ("check", "title", "upper", "bvid", "type", "id")
+        self.tree = ttk.Treeview(list_frame, columns=columns, show="headings", selectmode="browse")
+        headings = {
+            "check": ("选", 44, "center"),
+            "title": ("标题", 500, "w"),
+            "upper": ("UP 主", 150, "w"),
+            "bvid": ("BV 号", 130, "w"),
+            "type": ("类型", 60, "center"),
+            "id": ("ID", 100, "center"),
+        }
+        for col, (text, width, anchor) in headings.items():
+            self.tree.heading(col, text=text)
+            self.tree.column(col, width=width, anchor=anchor, stretch=(col == "title"))
+        self.tree.tag_configure("odd", background="#f6f7f9")
+        self.tree.bind("<Button-1>", self._on_tree_click)
+
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=scrollbar.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        actions = ttk.Frame(outer)
+        actions.pack(fill="x", pady=(8, 4))
+        self.btn_select_all = ttk.Button(actions, text="全选", command=lambda: self._set_all(True))
+        self.btn_select_all.pack(side="left")
+        self.btn_select_none = ttk.Button(actions, text="全不选", command=lambda: self._set_all(False))
+        self.btn_select_none.pack(side="left", padx=(6, 0))
+        self.btn_move = ttk.Button(actions, text="移动选中项", command=self.do_move)
+        self.btn_move.pack(side="right")
+        self.count_var = tk.StringVar(value="尚未搜索")
+        ttk.Label(actions, textvariable=self.count_var, foreground="#555").pack(side="left", padx=(16, 0))
+
+        self.status_var = tk.StringVar(value="就绪")
+        ttk.Label(outer, textvariable=self.status_var, foreground="#666").pack(fill="x", pady=(4, 0))
+        self._update_actions()
+
+    # ------------------------------------------------------------ 通用辅助
+
+    def _post(self, func, *args):
+        # 后台线程只往队列放任务，由主线程轮询执行，避免跨线程操作 Tk。
+        self.queue.put((func, args))
+
+    def _poll_queue(self):
+        while True:
+            try:
+                func, args = self.queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                func(*args)
+            except Exception as exc:
+                try:
+                    self._set_status("界面回调异常：%s" % exc)
+                except Exception:
+                    pass
+        try:
+            self.root.after(50, self._poll_queue)
+        except tk.TclError:
+            pass
+
+    def _set_status(self, message):
+        self.status_var.set(message)
+
+    def _set_busy(self, busy, message=None):
+        self.busy = busy
+        state = "disabled" if busy else "normal"
+        for button in (self.btn_auth, self.btn_refresh, self.btn_search,
+                       self.btn_select_all, self.btn_select_none):
+            button.config(state=state)
+        if busy:
+            self.btn_move.config(state="disabled")
+            self.btn_undo.config(state="disabled")
+        self.keyword_entry.config(state=state)
+        combo_state = "disabled" if busy else "readonly"
+        self.src_combo.config(state=combo_state)
+        self.tar_combo.config(state=combo_state)
+        if message:
+            self._set_status(message)
+        self._update_actions()
+
+    def _update_actions(self):
+        count = sum(1 for _item, checked in self.items.values() if checked)
+        if not self.busy:
+            self.btn_move.config(
+                state="normal" if count else "disabled",
+                text="移动选中项（%d）" % count if count else "移动选中项",
+            )
+            self.btn_undo.config(state="normal" if self.last_move_log else "disabled")
+        self.count_var.set(
+            "匹配 %d 个，已选 %d 个" % (len(self.items), count) if self.items else "尚未搜索"
+        )
+
+    def run_async(self, work, on_success, silent=False):
+        def target():
+            try:
+                result = work()
+            except core.AuthError as exc:
+                self._post(self._on_error, str(exc), True, silent)
+            except core.BiliError as exc:
+                self._post(self._on_error, "操作失败：%s" % exc, False, silent)
+            except SystemExit as exc:
+                self._post(self._on_error, str(exc), True, silent)
+            except Exception as exc:
+                self._post(self._on_error, "发生错误：%s" % exc, False, silent)
+            else:
+                self._post(on_success, result)
+
+        threading.Thread(target=target, daemon=True).start()
+
+    def _on_error(self, message, allow_reauth, silent=False):
+        self._set_busy(False)
+        self._set_status(message)
+        if silent:
+            return
+        messagebox.showerror("出错了", message, parent=self.root)
+        if allow_reauth:
+            self.open_cookie_dialog()
+
+    # ------------------------------------------------------------ 登录凭证
+
+    def load_account(self):
+        self._set_busy(True, "正在读取本地凭证…")
+        try:
+            cookie = core.load_cookie()
+        except SystemExit as exc:
+            self._set_busy(False)
+            self._set_status(str(exc))
+            self.open_cookie_dialog()
+            return
+        self._verify_and_load(cookie)
+
+    def _verify_and_load(self, cookie):
+        self.cookie = cookie
+        self.client = core.BiliClient(cookie)
+        client = self.client
+        self._set_busy(True, "正在验证登录并获取收藏夹…")
+
+        def work():
+            me = client.whoami()
+            return me, client.folders(me["mid"])
+
+        def done(result):
+            me, folders = result
+            self.mid = me.get("mid")
+            self.account_var.set("%s（UID %s）" % (me.get("uname", "?"), me.get("mid")))
+            self._apply_folders(folders)
+            self._set_busy(False, "登录有效，共 %d 个收藏夹" % len(folders))
+
+        self.run_async(work, done)
+
+    def _apply_folders(self, folders, preserve=False):
+        old_src = self.folder_by_display.get(self.src_combo.get())
+        old_tar = self.folder_by_display.get(self.tar_combo.get())
+        self.folders = folders
+        self.folder_by_display = {}
+        displays = []
+        for folder in folders:
+            display = "%s（%d 个）  [id=%s]" % (folder["title"], folder["count"], folder["id"])
+            displays.append(display)
+            self.folder_by_display[display] = folder
+        self.src_combo["values"] = displays
+        self.tar_combo["values"] = displays
+
+        restored_src = restored_tar = None
+        if preserve:
+            for display in displays:
+                folder = self.folder_by_display[display]
+                if old_src and folder["id"] == old_src["id"]:
+                    restored_src = display
+                if old_tar and folder["id"] == old_tar["id"]:
+                    restored_tar = display
+        if restored_src:
+            self.src_combo.set(restored_src)
+        elif displays:
+            self.src_combo.current(0)
+        if restored_tar:
+            self.tar_combo.set(restored_tar)
+        elif len(displays) > 1:
+            self.tar_combo.current(1)
+        elif displays:
+            self.tar_combo.current(0)
+
+    def _refresh_folders_silently(self):
+        if not self.client or not self.mid:
+            return
+        client = self.client
+        mid = self.mid
+
+        def work():
+            return client.folders(mid)
+
+        self.run_async(work, lambda folders: self._apply_folders(folders, preserve=True), silent=True)
+
+    def open_cookie_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("登录 B 站")
+        win.transient(self.root)
+        win.grab_set()
+        win.resizable(False, False)
+
+        frame = ttk.Frame(win, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text="粘贴网页端 Cookie（必须包含 SESSDATA 和 bili_jct）：",
+            wraplength=660,
+            justify="left",
+        ).pack(anchor="w")
+        ttk.Label(
+            frame,
+            text="获取方式：浏览器登录 bilibili.com → F12 → Application（应用）→ Cookies\n"
+                 "→ https://www.bilibili.com，复制 SESSDATA 与 bili_jct 的值。",
+            foreground="#666",
+            justify="left",
+        ).pack(anchor="w", pady=(4, 8))
+        ttk.Label(
+            frame,
+            text="注意：Cookie 会以明文保存在本机 .bilibili_cookie（已尽量限制文件权限），请勿分享该文件。",
+            foreground="#a15c00",
+            wraplength=660,
+            justify="left",
+        ).pack(anchor="w", pady=(0, 8))
+        if self.cookie:
+            ttk.Label(frame, text="当前已保存凭证，留空则保持不变。", foreground="#666").pack(anchor="w")
+
+        entry = ttk.Entry(frame, width=80, show="*")
+        entry.pack(fill="x")
+        entry.focus_set()
+
+        show_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            frame,
+            text="显示明文",
+            variable=show_var,
+            command=lambda: entry.config(show="" if show_var.get() else "*"),
+        ).pack(anchor="w", pady=(4, 0))
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(10, 0))
+        status = tk.StringVar(value="")
+        ttk.Label(buttons, textvariable=status, foreground="#c01c28").pack(side="left")
+
+        def save():
+            raw = entry.get().strip()
+            if not raw:
+                if self.cookie:
+                    win.destroy()
+                else:
+                    status.set("请输入 Cookie")
+                return
+            try:
+                cookie = core.normalize_cookie(raw)
+            except ValueError as exc:
+                status.set(str(exc))
+                return
+            btn_save.config(state="disabled")
+            status.set("正在验证…")
+            client = core.BiliClient(cookie)
+
+            def work():
+                return client.whoami()
+
+            def done(_me):
+                core.save_cookie(cookie)
+                win.destroy()
+                self._verify_and_load(cookie)
+
+            def failed(message):
+                btn_save.config(state="normal")
+                status.set(message)
+
+            def target():
+                try:
+                    result = work()
+                except (core.BiliError, SystemExit) as exc:
+                    self._post(failed, str(exc))
+                except Exception as exc:
+                    self._post(failed, "验证失败：%s" % exc)
+                else:
+                    self._post(done, result)
+
+            threading.Thread(target=target, daemon=True).start()
+
+        ttk.Button(buttons, text="取消", command=win.destroy).pack(side="right")
+        btn_save = ttk.Button(buttons, text="保存并验证", command=save)
+        btn_save.pack(side="right", padx=(0, 8))
+
+    # ------------------------------------------------------------ 搜索
+
+    def _selected_folder(self, combo):
+        display = combo.get()
+        return self.folder_by_display.get(display) if display else None
+
+    def do_search(self):
+        if self.busy or not self.client:
+            messagebox.showinfo("提示", "请先完成登录。", parent=self.root)
+            return
+        src = self._selected_folder(self.src_combo)
+        try:
+            keyword = core.require_keyword(self.keyword_var.get())
+        except ValueError as exc:
+            messagebox.showwarning("提示", str(exc), parent=self.root)
+            return
+        if not src:
+            messagebox.showwarning("提示", "请选择源收藏夹。", parent=self.root)
+            return
+
+        self._clear_results()
+        self._set_busy(True, "正在搜索“%s”…" % keyword)
+        client = self.client
+        folder_id = src["id"]
+
+        def progress(seen, total):
+            self._post(self._set_status, "正在扫描 %d/%s…" % (seen, total or "?"))
+
+        def work():
+            return core.collect_matches(client, folder_id, keyword, progress=progress)
+
+        def done(items):
+            self._populate(items)
+            self._set_busy(False, "在“%s”中匹配到 %d 个视频" % (src["title"], len(items)))
+
+        self.run_async(work, done)
+
+    def _clear_results(self):
+        self.tree.delete(*self.tree.get_children())
+        self.items.clear()
+        self._update_actions()
+
+    def _populate(self, items):
+        for index, item in enumerate(items):
+            upper = (item.get("upper") or {}).get("name") or "?"
+            iid = self.tree.insert(
+                "",
+                "end",
+                values=(
+                    UNCHECKED,
+                    core.shorten(item.get("title"), 80),
+                    core.shorten(upper, 30),
+                    item.get("bvid") or "-",
+                    item.get("type"),
+                    item.get("id"),
+                ),
+                tags=("odd",) if index % 2 else (),
+            )
+            self.items[iid] = (item, False)
+        self._update_actions()
+
+    def _on_tree_click(self, event):
+        if self.busy:
+            return
+        if self.tree.identify("region", event.x, event.y) != "cell":
+            return
+        if self.tree.identify_column(event.x) != "#1":
+            return
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            return
+        item, checked = self.items[iid]
+        checked = not checked
+        self.items[iid] = (item, checked)
+        self.tree.set(iid, "check", CHECKED if checked else UNCHECKED)
+        self._update_actions()
+
+    def _set_all(self, checked):
+        if self.busy:
+            return
+        for iid, (item, _old) in self.items.items():
+            self.items[iid] = (item, checked)
+            self.tree.set(iid, "check", CHECKED if checked else UNCHECKED)
+        self._update_actions()
+
+    # ------------------------------------------------------------ 批量移动
+
+    def do_move(self):
+        if self.busy or not self.client:
+            return
+        src = self._selected_folder(self.src_combo)
+        tar = self._selected_folder(self.tar_combo)
+        if not src or not tar:
+            messagebox.showwarning("提示", "请选择源收藏夹和目标收藏夹。", parent=self.root)
+            return
+        if src["id"] == tar["id"]:
+            messagebox.showwarning("提示", "源收藏夹和目标收藏夹不能相同。", parent=self.root)
+            return
+        selected = [item for item, checked in self.items.values() if checked]
+        if not selected:
+            messagebox.showwarning("提示", "请先勾选要移动的视频。", parent=self.root)
+            return
+
+        question = (
+            "即将把 %d 个视频\n从「%s」移动到「%s」。\n\n"
+            "移动会把这些视频从源收藏夹移除，是否继续？"
+            % (len(selected), src["title"], tar["title"])
+        )
+        if not messagebox.askyesno("确认移动", question, parent=self.root):
+            return
+
+        client = self.client
+        self._set_busy(True, "正在移动…")
+
+        def progress(_done, _total, message):
+            self._post(self._set_status, message)
+
+        def work():
+            return core.run_moves(client, selected, src, tar, on_progress=progress)
+
+        def done(outcome):
+            if outcome.log_path:
+                self.last_move_log = outcome.log_path
+            if outcome.verified:
+                moved_keys = {(item.get("id"), item.get("type")) for item in outcome.succeeded}
+                for iid, (item, _checked) in list(self.items.items()):
+                    if (item.get("id"), item.get("type")) in moved_keys:
+                        self.tree.delete(iid)
+                        del self.items[iid]
+            self._set_busy(False)
+            self._update_actions()
+            self._refresh_folders_silently()
+            self._report_move(outcome)
+            if isinstance(outcome.aborted, core.AuthError):
+                self.open_cookie_dialog()
+
+        self.run_async(work, done)
+
+    def _report_move(self, outcome):
+        lines = [
+            "成功 %d，失败 %d，未确认 %d，未处理 %d"
+            % (
+                len(outcome.succeeded),
+                len(outcome.failed),
+                len(outcome.uncertain),
+                len(outcome.skipped),
+            )
+        ]
+        if outcome.verified:
+            lines.append("已核对源收藏夹和目标收藏夹状态。")
+        elif outcome.verify_error:
+            lines.append(outcome.verify_error + "（列表中未删除任何行）")
+        else:
+            lines.append("未核对移动结果。")
+        if outcome.aborted:
+            lines.append("流程中止：%s" % outcome.aborted)
+        if outcome.interrupted:
+            lines.append("流程被手动中断。")
+
+        problems = outcome.failed + outcome.uncertain
+        if problems:
+            lines.append("")
+            lines.append("问题清单（最多显示 10 条）：")
+            for item, reason in problems[:10]:
+                lines.append("- %s：%s" % (core.shorten(item.get("title"), 40), reason))
+            if len(problems) > 10:
+                lines.append("……其余 %d 条见日志文件。" % (len(problems) - 10))
+
+        if outcome.log_path:
+            lines.append("")
+            lines.append("完整日志：%s" % outcome.log_path)
+        if outcome.log_error:
+            lines.append("日志写入失败：%s" % outcome.log_error)
+
+        text = "\n".join(lines)
+        if outcome.failed or outcome.uncertain or outcome.aborted or outcome.interrupted:
+            messagebox.showwarning("移动结果", text, parent=self.root)
+        else:
+            messagebox.showinfo("移动完成", text, parent=self.root)
+
+    # ------------------------------------------------------------ 撤销
+
+    def do_undo(self):
+        if self.busy or not self.client:
+            return
+        if not self.last_move_log:
+            messagebox.showinfo("提示", "本次会话还没有可撤销的移动。", parent=self.root)
+            return
+        log_path = self.last_move_log
+        try:
+            entries = core.read_move_log(log_path)
+        except Exception as exc:
+            messagebox.showerror("无法读取日志", str(exc), parent=self.root)
+            return
+        successes = [
+            entry for entry in entries
+            if entry.get("result") == "success" and entry.get("action") == "move"
+        ]
+        if not successes:
+            messagebox.showinfo("提示", "该日志中没有可撤销的成功移动。", parent=self.root)
+            return
+        if not messagebox.askyesno(
+            "确认撤销",
+            "将把本次移动的 %d 个视频从目标收藏夹移回源收藏夹。\n\n是否继续？" % len(successes),
+            parent=self.root,
+        ):
+            return
+
+        client = self.client
+        self._set_busy(True, "正在撤销…")
+
+        def progress(_done, _total, message):
+            self._post(self._set_status, message)
+
+        def work():
+            return core.undo_from_log(client, log_path, on_progress=progress)
+
+        def done(outcomes):
+            ok = sum(len(outcome.succeeded) for outcome in outcomes)
+            failed = sum(len(outcome.failed) + len(outcome.uncertain) for outcome in outcomes)
+            aborted = [outcome for outcome in outcomes if outcome.aborted or outcome.interrupted]
+            logs = [str(outcome.log_path) for outcome in outcomes if outcome.log_path]
+            self._set_busy(False)
+            self._refresh_folders_silently()
+            self._clear_results()
+            text = "撤销成功 %d 个，失败/未确认 %d 个。" % (ok, failed)
+            if logs:
+                text += "\n\n撤销日志：\n" + "\n".join(logs)
+            if failed or aborted:
+                messagebox.showwarning("撤销结果", text, parent=self.root)
+            else:
+                self.last_move_log = None
+                self._update_actions()
+                messagebox.showinfo("撤销完成", text, parent=self.root)
+
+        self.run_async(work, done)
+
+
+def main():
+    enable_dpi_awareness()
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

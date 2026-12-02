@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.bilibili_cookie
+move_log_*.jsonl
+undo_log_*.jsonl
