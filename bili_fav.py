@@ -42,6 +42,10 @@ TAG_WORKERS = 3      # 并发查标签的线程数，1 表示串行
 TAG_CACHE_FILE = SCRIPT_DIR / ".bili_tag_cache.json"
 TAG_CACHE_TTL = 7 * 24 * 3600   # 标签缓存有效期（秒）
 TAG_CACHE_LIMIT = 50000         # 标签缓存最多保留的条目数
+SCAN_CACHE_FILE = SCRIPT_DIR / ".bili_scan_cache.json"
+SCAN_CACHE_TTL = 24 * 3600      # 扫描缓存有效期（秒）
+SCAN_CACHE_FOLDERS = 20         # 扫描缓存最多保留的收藏夹数量
+FOLDER_CAPACITY = 1000          # 单个收藏夹最多可存放的项目数
 PAGE_SIZE = 20       # 收藏夹列表接口每页上限
 MOVE_BATCH = 20      # 单次移动请求携带的资源数量
 FOLDER_TITLE_LIMIT = 20  # B 站收藏夹名称长度上限（按 UTF-16 码元计）
@@ -278,6 +282,7 @@ class BiliClient:
                 "id": item.get("id"),
                 "title": item.get("title") or "",
                 "count": item.get("media_count") or 0,
+                "privacy": 1 if item.get("attr") == 1 else 0,
             }
             for item in items
         ]
@@ -369,7 +374,7 @@ class BiliClient:
             )
         except ApiError:
             data = None
-        if isinstance(data, list) and len(data) < 1000:
+        if isinstance(data, list) and len(data) <= 1000:
             for item in data:
                 if isinstance(item, dict) and item.get("id") is not None:
                     keys.add((item.get("id"), item.get("type")))
@@ -429,6 +434,13 @@ class BiliClient:
                 return
             self._tag_cache_dirty = False
 
+    def reset_tag_cache(self):
+        """清空内存中的标签缓存，配合删除磁盘缓存文件后使用。"""
+        with self._tag_lock:
+            self._tag_cache.clear()
+            self._tag_cache_loaded = True
+            self._tag_cache_dirty = False
+
     def fetch_tags(self, bvid):
         """获取单个视频的标签名称列表，先查内存/磁盘缓存，未命中才请求接口。"""
         if not bvid:
@@ -473,6 +485,155 @@ class BiliClient:
             "csrf_token": self.csrf,
         }
         return self.call(path, data=data)
+
+
+# ---------------------------------------------------------------- 扫描结果缓存
+
+_scan_cache_lock = threading.Lock()
+
+
+def _scan_cache_path(path=None):
+    return Path(path) if path else SCAN_CACHE_FILE
+
+
+def _read_scan_cache(path=None):
+    try:
+        payload = json.loads(_scan_cache_path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return {}
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {key: value for key, value in entries.items() if isinstance(value, dict)}
+
+
+def _write_scan_cache(entries, path=None):
+    target = _scan_cache_path(path)
+    temp = target.with_name("%s.%d.tmp" % (target.name, os.getpid()))
+    try:
+        temp.write_text(
+            json.dumps({"version": 1, "entries": entries}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(str(temp), str(target))
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+
+
+def _scan_cache_item(item):
+    return {
+        "id": item.get("id"),
+        "type": item.get("type"),
+        "bvid": item.get("bvid"),
+        "title": item.get("title") or "",
+        "upper": {"name": (item.get("upper") or {}).get("name") or ""},
+    }
+
+
+def cached_scan(folder_id, expected_count=None, path=None, ttl=SCAN_CACHE_TTL):
+    """读取未过期的扫描缓存，返回 (items, 缓存时间戳, total) 或 None。"""
+    with _scan_cache_lock:
+        entries = _read_scan_cache(path)
+    entry = entries.get(str(folder_id))
+    if not isinstance(entry, dict):
+        return None
+    items = entry.get("items")
+    cached_at = entry.get("ts")
+    total = entry.get("total")
+    if not isinstance(items, list) or not isinstance(cached_at, (int, float)):
+        return None
+    if time.time() - cached_at > ttl:
+        return None
+    items = [item for item in items if isinstance(item, dict)]
+    if expected_count is not None and total is not None:
+        try:
+            if int(total) != int(expected_count):
+                return None
+        except (TypeError, ValueError):
+            return None
+    return items, cached_at, total
+
+
+def save_scan_cache(folder_id, items, total, path=None):
+    """写入完整扫描结果，只保留展示与匹配所需字段。"""
+    trimmed = [_scan_cache_item(item) for item in items]
+    with _scan_cache_lock:
+        entries = _read_scan_cache(path)
+        entries[str(folder_id)] = {
+            "ts": time.time(),
+            "total": int(total if total is not None else len(trimmed)),
+            "items": trimmed,
+        }
+        if len(entries) > SCAN_CACHE_FOLDERS:
+            ordered = sorted(entries.items(), key=lambda pair: pair[1].get("ts") or 0)
+            for key, _entry in ordered[: len(entries) - SCAN_CACHE_FOLDERS]:
+                entries.pop(key, None)
+        _write_scan_cache(entries, path)
+
+
+def invalidate_scan_cache(folder_id, path=None):
+    """删除指定收藏夹的扫描缓存（移动/复制/撤销后调用）。"""
+    with _scan_cache_lock:
+        entries = _read_scan_cache(path)
+        if str(folder_id) in entries:
+            entries.pop(str(folder_id), None)
+            _write_scan_cache(entries, path)
+
+
+def clear_cache_files():
+    """删除扫描缓存与标签缓存文件，返回被删除的文件名列表。"""
+    removed = []
+    with _scan_cache_lock:
+        for path in (SCAN_CACHE_FILE, TAG_CACHE_FILE):
+            try:
+                if path.exists():
+                    path.unlink()
+                    removed.append(path.name)
+            except OSError:
+                continue
+    return removed
+
+
+def scan_folder(client, folder_id, progress=None, should_stop=None, limit=0, state=None,
+                use_cache=True, expected_count=None, refresh=False):
+    """扫描收藏夹，优先复用本地缓存；只缓存完整、未被取消的扫描结果。"""
+    state = state if state is not None else {}
+    if use_cache and not limit and not refresh:
+        hit = cached_scan(folder_id, expected_count)
+        if hit is not None:
+            items, cached_at, total = hit
+            state.update(
+                {
+                    "scanned": len(items),
+                    "total": total,
+                    "truncated": False,
+                    "from_cache": True,
+                    "cached_at": cached_at,
+                }
+            )
+            return items
+    items = list(client.iter_media(
+        folder_id, progress=progress, should_stop=should_stop,
+        limit=limit, state=state,
+    ))
+    cancelled = bool(should_stop and should_stop())
+    state["from_cache"] = False
+    total = state.get("total")
+    complete = not limit and not cancelled and not state.get("truncated")
+    if complete and total:
+        try:
+            complete = len(items) >= int(total)
+        except (TypeError, ValueError):
+            complete = False
+    if complete:
+        save_scan_cache(folder_id, items, total or len(items))
+        state["cached_at"] = time.time()
+    return items
 
 
 # ---------------------------------------------------------------- 关键字与收藏夹
@@ -603,17 +764,19 @@ def tag_matches(client, items, keyword, basic, progress=None, should_stop=None,
 
 def collect_matches(client, folder_id, keyword, progress=None, tags=True,
                     tag_progress=None, confirm_tags=None, should_stop=None,
-                    workers=1, scan_limit=0, scan_state=None, tag_state=None):
+                    workers=1, scan_limit=0, scan_state=None, tag_state=None,
+                    use_cache=True, folder_count=None, refresh=False):
     """拉取整个收藏夹后本地匹配标题/UP；可选逐个查询标签。
 
     scan_limit > 0 时最多扫描这么多视频，达到后自动停止翻页以降低风控风险；
     scan_state 会带上本次扫描的 scanned/total/truncated 信息。
     """
     keyword = require_keyword(keyword)
-    items = list(client.iter_media(
-        folder_id, progress=progress, should_stop=should_stop,
-        limit=scan_limit, state=scan_state,
-    ))
+    items = scan_folder(
+        client, folder_id, progress=progress, should_stop=should_stop,
+        limit=scan_limit, state=scan_state, use_cache=use_cache,
+        expected_count=folder_count, refresh=refresh,
+    )
     basic = basic_matches(items, keyword)
     if not tags:
         return basic
@@ -708,12 +871,13 @@ def _notify(callback, done, total, message):
         pass
 
 
-def run_transfer(client, items, src, tar, action="move", log_dir=None, on_progress=None, verify=True):
+def run_transfer(client, items, src, tar, action="move", log_dir=None, on_progress=None,
+                 verify=True, log_path=None, append=False):
     """执行移动/复制并写日志。可预期错误会记录在返回值中，不向调用方抛出。"""
     outcome = MoveOutcome(src, tar, action)
     transfer = client.copy if action == "copy" else client.move
     log_dir = Path(log_dir) if log_dir else SCRIPT_DIR
-    outcome.log_path = _log_path(log_dir, action)
+    outcome.log_path = Path(log_path) if log_path else _log_path(log_dir, action)
     total = len(items)
     attempted = []  # (item, 是否声称成功, 批次错误原因)
     done = 0
@@ -755,6 +919,10 @@ def run_transfer(client, items, src, tar, action="move", log_dir=None, on_progre
         outcome.interrupted = True
 
     outcome.skipped = items[len(attempted):]
+
+    if attempted:
+        invalidate_scan_cache(src.get("id"))
+        invalidate_scan_cache(tar.get("id"))
 
     src_keys = tar_keys = None
     if attempted and verify:
@@ -813,9 +981,10 @@ def run_transfer(client, items, src, tar, action="move", log_dir=None, on_progre
             outcome.uncertain.append((item, error or "转移结果未确认"))
 
     try:
-        _write_move_log(outcome)
+        _write_move_log(outcome, append=append)
     except Exception as exc:
         outcome.log_error = str(exc)
+        outcome.log_path = None
     return outcome
 
 
@@ -857,9 +1026,10 @@ def _log_entries(outcome):
     return entries
 
 
-def _write_move_log(outcome):
+def _write_move_log(outcome, append=False):
     entries = _log_entries(outcome)
-    with outcome.log_path.open("w", encoding="utf-8") as handle:
+    mode = "a" if append else "w"
+    with outcome.log_path.open(mode, encoding="utf-8") as handle:
         for entry in entries:
             handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
@@ -924,6 +1094,130 @@ def undo_from_log(client, log_path, on_progress=None, verify=True):
     return outcomes
 
 
+def _truncate_width(text, max_width):
+    """按 UTF-16 码元截断，保证不超过给定宽度。"""
+    if max_width <= 0:
+        return ""
+    chunks = []
+    used = 0
+    for char in text:
+        width = 2 if ord(char) > 0xFFFF else 1
+        if used + width > max_width:
+            break
+        chunks.append(char)
+        used += width
+    return "".join(chunks)
+
+
+def split_folder_title(base, number, existing_titles=()):
+    """生成「原名-N」形式的唯一收藏夹名，并保证长度不超过 B 站上限。"""
+    base = (base or "").strip() or "收藏夹"
+    existing = {str(title) for title in existing_titles if title}
+    index = max(2, int(number))
+    while index < 10000:
+        suffix = "-%d" % index
+        available = FOLDER_TITLE_LIMIT - title_width(suffix)
+        title = normalize_folder_title(
+            _truncate_width(base, max(1, available)).rstrip() + suffix
+        )
+        if title not in existing:
+            return title
+        index += 1
+    raise BiliError("无法生成唯一的收藏夹名称")
+
+
+def plan_split_transfer(items, tar, folders=(), capacity=FOLDER_CAPACITY):
+    """按目标剩余容量把 items 拆成 [(收藏夹或新建规格, 分片), ...]。"""
+    items = list(items)
+    if not items:
+        return []
+    capacity = max(1, int(capacity))
+    remaining = max(0, capacity - int(tar.get("count") or 0))
+    plans = []
+    index = 0
+    if remaining:
+        chunk = items[:remaining]
+        plans.append((dict(tar), chunk))
+        index = len(chunk)
+    existing = {folder.get("title") for folder in folders if folder.get("title")}
+    number = 2
+    while index < len(items):
+        title = split_folder_title(tar.get("title") or "收藏夹", number, existing)
+        existing.add(title)
+        spec = {
+            "title": title,
+            "privacy": tar.get("privacy", 0),
+            "count": 0,
+            "new": True,
+        }
+        chunk = items[index: index + capacity]
+        plans.append((spec, chunk))
+        index += len(chunk)
+        number += 1
+    return plans
+
+
+def run_split_transfer(client, items, src, tar, action="move", folders=(),
+                       log_dir=None, on_progress=None, verify=True):
+    """按容量分批执行移动/复制；需要时自动新建收藏夹，并合并为一份日志。"""
+    plans = plan_split_transfer(items, tar, folders)
+    if not plans:
+        return MoveOutcome(src, tar, action)
+    if len(plans) == 1 and not plans[0][0].get("new"):
+        return run_transfer(
+            client, items, src, tar, action=action, log_dir=log_dir,
+            on_progress=on_progress, verify=verify,
+        )
+
+    combined = MoveOutcome(src, tar, action)
+    combined.plan = plans
+    combined.created_folders = []
+    shared_log = _log_path(Path(log_dir) if log_dir else SCRIPT_DIR, action)
+    first = True
+    all_verified = True
+    for spec, chunk in plans:
+        if combined.aborted is not None:
+            combined.skipped.extend(chunk)
+            continue
+        folder = spec
+        if spec.get("new"):
+            try:
+                _notify(on_progress, 0, 0, "正在新建收藏夹「%s」…" % spec["title"])
+                folder = client.create_folder(spec["title"], spec.get("privacy", 0))
+            except (AuthError, RateLimitError, ApiError, NetworkError) as exc:
+                combined.aborted = exc
+                combined.skipped.extend(chunk)
+                continue
+            folder["count"] = 0
+            combined.created_folders.append(folder)
+        outcome = run_transfer(
+            client, chunk, src, folder, action=action,
+            log_path=shared_log, append=not first,
+            on_progress=on_progress, verify=verify,
+        )
+        if combined.log_path is None:
+            combined.log_path = outcome.log_path
+        first = False
+        combined.succeeded.extend(outcome.succeeded)
+        combined.failed.extend(outcome.failed)
+        combined.uncertain.extend(outcome.uncertain)
+        combined.skipped.extend(outcome.skipped)
+        if outcome.aborted is not None and combined.aborted is None:
+            combined.aborted = outcome.aborted
+        combined.interrupted = combined.interrupted or outcome.interrupted
+        if not outcome.verified:
+            all_verified = False
+            if outcome.verify_error:
+                combined.verify_error = outcome.verify_error
+        if outcome.log_error:
+            combined.log_error = outcome.log_error
+            combined.log_path = None
+    combined.verified = all_verified and bool(
+        combined.succeeded or combined.failed or combined.uncertain
+    )
+    return combined
+
+
 def latest_move_log():
     logs = sorted(
         SCRIPT_DIR.glob("move_log_*.jsonl"),
@@ -960,6 +1254,17 @@ def _print_outcome(outcome):
         print("日志写入失败：%s" % outcome.log_error)
     if outcome.log_path:
         print("操作日志：%s" % outcome.log_path)
+
+    created = getattr(outcome, "created_folders", None)
+    if created:
+        print("已新建收藏夹：")
+        for folder in created:
+            print("  - %s（id=%s）" % (folder.get("title"), folder.get("id")))
+    plans = getattr(outcome, "plan", None)
+    if plans and len(plans) > 1:
+        print("分批存放：")
+        for folder, chunk in plans:
+            print("  - %s：%d 个" % (folder.get("title"), len(chunk)))
 
     for title, items in (("失败", outcome.failed), ("未确认", outcome.uncertain)):
         if not items:
@@ -1030,7 +1335,7 @@ def _console_tag_progress(done, total):
 
 
 def _collect_for_cli(client, folder_id, keyword, include_tags, tag_workers=TAG_WORKERS,
-                     scan_limit=0):
+                     scan_limit=0, use_cache=True, refresh=False, folder_count=None):
     if include_tags:
         print(
             "标签匹配已开启：标题/UP 未命中的视频会查询标签（%d 线程并发，已缓存的直接跳过）。"
@@ -1051,8 +1356,20 @@ def _collect_for_cli(client, folder_id, keyword, include_tags, tag_workers=TAG_W
         scan_limit=scan_limit,
         scan_state=scan_state,
         tag_state=tag_state,
+        use_cache=use_cache,
+        folder_count=folder_count,
+        refresh=refresh,
     )
     return items, scan_state, tag_state
+
+
+def _print_cache_note(scan_state):
+    if scan_state and scan_state.get("from_cache"):
+        cached_at = scan_state.get("cached_at") or time.time()
+        print(
+            "使用本地扫描缓存（%s），如需最新结果请加 --refresh。"
+            % time.strftime("%Y-%m-%d %H:%M", time.localtime(cached_at))
+        )
 
 
 def _print_tag_warning(tag_state):
@@ -1086,8 +1403,11 @@ def cmd_search(args):
 
     scan_client = BiliClient("", read_delay=args.read_delay) if args.guest else client
     items, scan_state, tag_state = _collect_for_cli(
-        scan_client, folder["id"], keyword, not args.no_tags, args.tag_workers, args.scan_limit
+        scan_client, folder["id"], keyword, not args.no_tags, args.tag_workers,
+        args.scan_limit, use_cache=not args.refresh, refresh=args.refresh,
+        folder_count=folder.get("count"),
     )
+    _print_cache_note(scan_state)
     _print_scan_warning(scan_state, args.scan_limit)
     _print_tag_warning(tag_state)
     if args.guest and (scan_state.get("scanned") or 0) == 0 and (folder.get("count") or 0) > 0:
@@ -1117,8 +1437,11 @@ def _cmd_transfer(args, action):
 
     scan_client = BiliClient("", read_delay=args.read_delay) if args.guest else client
     items, scan_state, tag_state = _collect_for_cli(
-        scan_client, src["id"], keyword, not args.no_tags, args.tag_workers, args.scan_limit
+        scan_client, src["id"], keyword, not args.no_tags, args.tag_workers,
+        args.scan_limit, use_cache=not args.refresh, refresh=args.refresh,
+        folder_count=src.get("count"),
     )
+    _print_cache_note(scan_state)
     _print_scan_warning(scan_state, args.scan_limit)
     _print_tag_warning(tag_state)
     if args.guest and (scan_state.get("scanned") or 0) == 0 and (src.get("count") or 0) > 0:
@@ -1135,6 +1458,18 @@ def _cmd_transfer(args, action):
         print("匹配到 %d 个视频：" % len(items))
     print_media(items)
 
+    plans = plan_split_transfer(items, tar, folders)
+    if len(plans) > 1:
+        remaining = max(0, FOLDER_CAPACITY - int(tar.get("count") or 0))
+        print(
+            "目标收藏夹「%s」当前 %d 个，剩余容量 %d；本次 %d 个将分批存放："
+            % (tar["title"], int(tar.get("count") or 0), remaining, len(items))
+        )
+        for folder, chunk in plans:
+            prefix = "新建" if folder.get("new") else "存入"
+            print("  %s「%s」：%d 个" % (prefix, folder.get("title"), len(chunk)))
+        print("注意：单个收藏夹最多 %d 个，超出部分会自动新建收藏夹。" % FOLDER_CAPACITY)
+
     if args.dry_run:
         print("--dry-run 模式：未执行任何%s。" % label)
         return
@@ -1149,12 +1484,13 @@ def _cmd_transfer(args, action):
             print("已取消。")
             return
 
-    outcome = run_transfer(
+    outcome = run_split_transfer(
         client,
         items,
         src,
         tar,
         action=action,
+        folders=folders,
         on_progress=lambda d, t, message: print(message),
         verify=not args.no_verify,
     )
@@ -1261,6 +1597,8 @@ def _add_tag_arguments(parser):
                         help="最多扫描多少个视频，达到后自动停止以避免触发风控；0 表示不限（默认 0）")
     parser.add_argument("--guest", action="store_true",
                         help="只读请求（翻页、查标签）使用游客身份，需收藏夹公开；移动/复制仍用登录身份")
+    parser.add_argument("--refresh", action="store_true",
+                        help="忽略本地扫描缓存，强制重新扫描收藏夹")
 
 
 def _add_transfer_arguments(parser, action):

@@ -12,6 +12,7 @@
 import queue
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 
@@ -48,6 +49,13 @@ class App:
         self.cancel_event = threading.Event()
         self.queue = queue.Queue()
         self.last_move_log = None
+        self._drag_anchor = None
+        self._drag_anchor_index = None
+        self._drag_applied = set()
+        self._drag_original = None
+        self._drag_value = False
+        self._drag_moved = False
+        self._drag_column = ""
 
         self.root.title("B 站收藏夹整理工具")
         self.root.geometry("1080x700")
@@ -83,6 +91,8 @@ class App:
         self.btn_new_folder.pack(side="right", padx=(0, 8))
         self.btn_undo = ttk.Button(header, text="撤销上次移动", command=self.do_undo, state="disabled")
         self.btn_undo.pack(side="right", padx=(0, 8))
+        self.btn_clear_cache = ttk.Button(header, text="清除缓存", command=self.clear_caches)
+        self.btn_clear_cache.pack(side="right", padx=(0, 8))
 
         config = ttk.LabelFrame(outer, text="整理设置", padding=10)
         config.pack(fill="x", pady=(10, 8))
@@ -146,6 +156,12 @@ class App:
             text="扫描使用游客身份（需公开收藏夹，写操作仍用登录身份）",
             variable=self.guest_var,
         ).pack(side="left", padx=(16, 0))
+        self.refresh_scan_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            delay_frame,
+            text="重新扫描（忽略本地缓存）",
+            variable=self.refresh_scan_var,
+        ).pack(side="left", padx=(16, 0))
 
         ttk.Label(config, text="操作方式").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=(8, 0))
         self.mode_var = tk.StringVar(value="move")
@@ -177,7 +193,9 @@ class App:
             self.tree.heading(col, text=text)
             self.tree.column(col, width=width, anchor=anchor, stretch=(col == "title"))
         self.tree.tag_configure("odd", background="#f6f7f9")
-        self.tree.bind("<Button-1>", self._on_tree_click)
+        self.tree.bind("<ButtonPress-1>", self._on_tree_press)
+        self.tree.bind("<B1-Motion>", self._on_tree_drag)
+        self.tree.bind("<ButtonRelease-1>", self._on_tree_release)
 
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=scrollbar.set)
@@ -237,7 +255,7 @@ class App:
             self.cancel_event = threading.Event()
         state = "disabled" if busy else "normal"
         for button in (self.btn_auth, self.btn_refresh, self.btn_new_folder, self.btn_search,
-                       self.btn_select_all, self.btn_select_none):
+                       self.btn_select_all, self.btn_select_none, self.btn_clear_cache):
             button.config(state=state)
         if busy:
             self.btn_move.config(state="disabled")
@@ -273,9 +291,18 @@ class App:
                 text="%s（%d）" % (label, count) if count else label,
             )
             self.btn_undo.config(state="normal" if self.last_move_log else "disabled")
-        self.count_var.set(
-            "匹配 %d 个，已选 %d 个" % (len(self.items), count) if self.items else "尚未搜索"
-        )
+        if not self.items:
+            self.count_var.set("尚未搜索")
+            return
+        hint = ""
+        if count > core.FOLDER_CAPACITY:
+            hint += "；已选超过单夹 %d 上限，将自动分批" % core.FOLDER_CAPACITY
+        tar = self._selected_folder(self.tar_combo)
+        if count and tar:
+            remaining = max(0, core.FOLDER_CAPACITY - int(tar.get("count") or 0))
+            if count > remaining:
+                hint += "；目标剩余容量 %d，超出部分将自动新建收藏夹" % remaining
+        self.count_var.set("匹配 %d 个，已选 %d 个%s" % (len(self.items), count, hint))
 
     def _on_mode_change(self):
         self._update_actions()
@@ -497,6 +524,24 @@ class App:
         btn_create = ttk.Button(buttons, text="创建", command=create)
         btn_create.pack(side="right", padx=(0, 8))
 
+    def clear_caches(self):
+        if self.busy:
+            return
+        if not messagebox.askyesno(
+            "清除缓存",
+            "将删除本地扫描缓存（.bili_scan_cache.json）与标签缓存（.bili_tag_cache.json）。\n"
+            "下次搜索会重新扫描并查询标签。是否继续？",
+            parent=self.root,
+        ):
+            return
+        removed = core.clear_cache_files()
+        if self.client:
+            self.client.reset_tag_cache()
+        if removed:
+            self._set_status("已清除缓存：%s" % "、".join(removed))
+        else:
+            self._set_status("没有可清除的缓存文件")
+
     def open_cookie_dialog(self):
         win = tk.Toplevel(self.root)
         win.title("登录 B 站")
@@ -636,6 +681,7 @@ class App:
         folder_id = src["id"]
         include_tags = self.tags_var.get()
         tag_workers = core.TAG_WORKERS if self.tag_workers_var.get() else 1
+        refresh_scan = self.refresh_scan_var.get()
         cancel = self.cancel_event
         scan_state = {}
         tag_state = {}
@@ -644,14 +690,23 @@ class App:
             self._post(self._set_status, "正在扫描 %d/%s…" % (seen, total or "?"))
 
         def scan():
-            return list(scan_client.iter_media(
-                folder_id, progress=scan_progress, should_stop=cancel.is_set,
+            return core.scan_folder(
+                scan_client, folder_id,
+                progress=scan_progress, should_stop=cancel.is_set,
                 limit=scan_limit, state=scan_state,
-            ))
+                use_cache=not refresh_scan, expected_count=src.get("count"),
+                refresh=refresh_scan,
+            )
 
         def finish(items):
             self._populate(items)
             notes = []
+            if scan_state.get("from_cache"):
+                cached_at = scan_state.get("cached_at") or time.time()
+                notes.append(
+                    "使用本地扫描缓存（%s），勾选「重新扫描」可强制刷新"
+                    % time.strftime("%Y-%m-%d %H:%M", time.localtime(cached_at))
+                )
             if tag_state.get("rate_limited"):
                 notes.append("查询标签时触发限流，已立即停止，结果可能不完整")
             if guest_mode and (scan_state.get("scanned") or 0) == 0 and (src.get("count") or 0) > 0:
@@ -735,16 +790,81 @@ class App:
             self.items[iid] = (item, False)
         self._update_actions()
 
-    def _on_tree_click(self, event):
+    def _on_tree_press(self, event):
+        self._drag_anchor = None
+        self._drag_anchor_index = None
+        self._drag_applied = set()
+        self._drag_original = None
+        self._drag_moved = False
         if self.busy:
             return
         if self.tree.identify("region", event.x, event.y) != "cell":
             return
-        if self.tree.identify_column(event.x) != "#1":
-            return
         iid = self.tree.identify_row(event.y)
         if not iid:
             return
+        _item, checked = self.items[iid]
+        self._drag_anchor = iid
+        self._drag_anchor_index = self.tree.index(iid)
+        self._drag_column = self.tree.identify_column(event.x)
+        self._drag_value = not checked
+
+    def _on_tree_drag(self, event):
+        if self.busy or not self._drag_anchor:
+            return
+        iid = self.tree.identify_row(event.y)
+        if not iid:
+            if event.y < 20:
+                self.tree.yview_scroll(-1, "units")
+            elif event.y > self.tree.winfo_height() - 20:
+                self.tree.yview_scroll(1, "units")
+            return
+        current = self.tree.index(iid)
+        if current == self._drag_anchor_index and not self._drag_moved:
+            return
+        children = self.tree.get_children()
+        low, high = sorted((self._drag_anchor_index, current))
+        covered = set(children[low: high + 1])
+        if self._drag_original is None:
+            self._drag_original = {
+                row_id: checked for row_id, (_item, checked) in self.items.items()
+            }
+        changed = False
+        for row_id in self._drag_applied - covered:
+            changed = self._set_checked(
+                row_id, self._drag_original.get(row_id, False)
+            ) or changed
+        for row_id in covered - self._drag_applied:
+            changed = self._set_checked(row_id, self._drag_value) or changed
+        self._drag_applied = covered
+        self._drag_moved = True
+        self.tree.see(iid)
+        if changed:
+            self._update_actions()
+
+    def _on_tree_release(self, _event):
+        anchor = self._drag_anchor
+        moved = self._drag_moved
+        column = self._drag_column
+        self._drag_anchor = None
+        self._drag_anchor_index = None
+        self._drag_applied = set()
+        self._drag_original = None
+        self._drag_moved = False
+        if self.busy or not anchor or moved:
+            return
+        if column == "#1":
+            self._toggle_item(anchor)
+
+    def _set_checked(self, iid, value):
+        item, checked = self.items[iid]
+        if checked == value:
+            return False
+        self.items[iid] = (item, value)
+        self.tree.set(iid, "check", CHECKED if value else UNCHECKED)
+        return True
+
+    def _toggle_item(self, iid):
         item, checked = self.items[iid]
         checked = not checked
         self.items[iid] = (item, checked)
@@ -778,31 +898,93 @@ class App:
         if not selected:
             messagebox.showwarning("提示", "请先勾选要%s的视频。" % label, parent=self.root)
             return
-
-        if action == "copy":
-            question = (
-                "即将把 %d 个视频\n从「%s」复制到「%s」。\n\n"
-                "源收藏夹中的视频会保留，是否继续？"
-                % (len(selected), src["title"], tar["title"])
-            )
-        else:
-            question = (
-                "即将把 %d 个视频\n从「%s」移动到「%s」。\n\n"
-                "移动会把这些视频从源收藏夹移除，是否继续？"
-                % (len(selected), src["title"], tar["title"])
-            )
-        if not messagebox.askyesno("确认%s" % label, question, parent=self.root):
+        if self.mid is None:
+            messagebox.showwarning("提示", "缺少账号信息，请重新登录。", parent=self.root)
             return
 
         client = self.client
+        mid = self.mid
+        self._set_busy(True, "正在检查目标收藏夹容量…")
+
+        def work():
+            return client.folders(mid)
+
+        def ready(folders):
+            try:
+                self._apply_folders(folders, preserve=True)
+                src_now = next(
+                    (folder for folder in self.folders if str(folder["id"]) == str(src["id"])),
+                    src,
+                )
+                tar_now = next(
+                    (folder for folder in self.folders if str(folder["id"]) == str(tar["id"])),
+                    tar,
+                )
+                if str(src_now["id"]) == str(tar_now["id"]):
+                    self._set_busy(False)
+                    messagebox.showwarning(
+                        "提示", "源收藏夹和目标收藏夹不能相同。", parent=self.root
+                    )
+                    return
+                plans = core.plan_split_transfer(selected, tar_now, self.folders)
+                question = self._build_transfer_question(
+                    action, selected, src_now, tar_now, plans
+                )
+                if not messagebox.askyesno("确认%s" % label, question, parent=self.root):
+                    self._set_busy(False)
+                    return
+                self._start_transfer(client, selected, src_now, tar_now, action, label)
+            except Exception as exc:
+                self._set_busy(False)
+                self._set_status("检查目标收藏夹容量失败：%s" % exc)
+
+        self.run_async(work, ready)
+
+    def _build_transfer_question(self, action, selected, src, tar, plans):
+        if action == "copy":
+            lines = [
+                "即将把 %d 个视频从「%s」复制到「%s」。"
+                % (len(selected), src["title"], tar["title"]),
+                "",
+                "源收藏夹中的视频会保留，是否继续？",
+            ]
+        else:
+            lines = [
+                "即将把 %d 个视频从「%s」移动到「%s」。"
+                % (len(selected), src["title"], tar["title"]),
+                "",
+                "移动会把这些视频从源收藏夹移除，是否继续？",
+            ]
+        if len(plans) > 1:
+            remaining = max(0, core.FOLDER_CAPACITY - int(tar.get("count") or 0))
+            lines.extend(
+                [
+                    "",
+                    "注意：目标收藏夹当前 %d 个，剩余容量 %d，已选 %d 个，将分批存放："
+                    % (int(tar.get("count") or 0), remaining, len(selected)),
+                ]
+            )
+            for folder, chunk in plans:
+                prefix = "新建" if folder.get("new") else "存入"
+                privacy = ""
+                if folder.get("new"):
+                    privacy = "，%s" % ("私密" if folder.get("privacy") == 1 else "公开")
+                lines.append(
+                    "· %s「%s」%s：%d 个"
+                    % (prefix, folder.get("title"), privacy, len(chunk))
+                )
+        return "\n".join(lines)
+
+    def _start_transfer(self, client, selected, src, tar, action, label):
         self._set_busy(True, "正在%s…" % label)
 
         def progress(_done, _total, message):
             self._post(self._set_status, message)
 
         def work():
-            return core.run_transfer(
-                client, selected, src, tar, action=action, on_progress=progress
+            return core.run_split_transfer(
+                client, selected, src, tar, action=action,
+                folders=self.folders, on_progress=progress,
             )
 
         def done(outcome):
@@ -848,6 +1030,18 @@ class App:
             lines.append("流程中止：%s" % outcome.aborted)
         if outcome.interrupted:
             lines.append("流程被手动中断。")
+
+        created = getattr(outcome, "created_folders", None)
+        if created:
+            lines.append("")
+            lines.append("已新建收藏夹：")
+            for folder in created:
+                lines.append("- %s（id=%s）" % (folder.get("title"), folder.get("id")))
+        plans = getattr(outcome, "plan", None)
+        if plans and len(plans) > 1:
+            lines.append("分批存放：")
+            for folder, chunk in plans:
+                lines.append("- %s：%d 个" % (folder.get("title"), len(chunk)))
 
         problems = outcome.failed + outcome.uncertain
         if problems:
