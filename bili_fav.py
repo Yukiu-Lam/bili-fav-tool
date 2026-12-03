@@ -178,9 +178,10 @@ class BiliClient:
             "User-Agent": UA,
             "Referer": "https://www.bilibili.com/",
             "Origin": "https://www.bilibili.com",
-            "Cookie": self.cookie,
             "Accept": "application/json, text/plain, */*",
         }
+        if self.cookie:
+            headers["Cookie"] = self.cookie
         if is_post:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
 
@@ -297,14 +298,20 @@ class BiliClient:
             "privacy": privacy,
         }
 
-    def iter_media(self, folder_id, progress=None, should_stop=None):
-        """分页遍历整个收藏夹，不向服务端下发 keyword，保证本地匹配（含 UP 名）不漏。"""
+    def iter_media(self, folder_id, progress=None, should_stop=None, limit=0, state=None):
+        """分页遍历整个收藏夹，不向服务端下发 keyword，保证本地匹配（含 UP 名）不漏。
+
+        limit > 0 时，扫描到 limit 个视频就自动停止翻页，避免请求过多触发风控；
+        state 传入 dict 时，会写入 scanned（已扫描数）、total（收藏夹总数）和
+        truncated（是否因 limit 提前停止）供调用方判断结果是否完整。
+        """
         page = 1
         seen = 0
         total = None
+        truncated = False
         while True:
             if should_stop and should_stop():
-                return
+                break
             data = self.call(
                 "/x/v3/fav/resource/list",
                 params={
@@ -319,14 +326,24 @@ class BiliClient:
             )
             data = data or {}
             total = (data.get("info") or {}).get("media_count") or total
-            for item in data.get("medias") or []:
+            medias = data.get("medias") or []
+            cut_in_page = False
+            for item in medias:
+                if limit and seen >= limit:
+                    cut_in_page = True
+                    break
                 seen += 1
                 yield item
             if progress:
                 progress(seen, total)
+            if limit and seen >= limit:
+                truncated = cut_in_page or bool(data.get("has_more"))
+                break
             if not data.get("has_more"):
                 break
             page += 1
+        if state is not None:
+            state.update({"scanned": seen, "total": total, "truncated": truncated})
 
     def folder_keys(self, folder_id, progress=None):
         """返回收藏夹内全部 (id, type)。先用 ids 接口快查，超过 1000 条则回退全量分页。"""
@@ -504,22 +521,22 @@ def tag_candidates(items, keyword, basic):
 
 
 def _check_tags(client, candidates, needle, matched, progress=None,
-                should_stop=None, workers=1):
+                should_stop=None, workers=1, state=None):
     """查询候选视频的标签并写入 matched。
 
-    并发查询时若触发限流，会自动降级为单线程重试剩余候选；再次限流才向上抛出。
+    一旦触发限流/风控就立即停止，不再继续请求；已完成的匹配结果保留，
+    并通过 state["rate_limited"] 告知调用方结果不完整。
     """
     total = len(candidates)
     queue = deque(candidates)
     inflight = {}
     done = 0
-    degraded = workers <= 1
     pool = ThreadPoolExecutor(max_workers=workers)
     try:
         while queue or inflight:
             if should_stop and should_stop():
                 break
-            while queue and len(inflight) < (1 if degraded else workers):
+            while queue and len(inflight) < workers:
                 item = queue.popleft()
                 inflight[pool.submit(client.fetch_tags, item.get("bvid"))] = item
             if not inflight:
@@ -536,11 +553,7 @@ def _check_tags(client, candidates, needle, matched, progress=None,
                     raise
                 except RateLimitError as exc:
                     rate_limited = exc
-                    queue.appendleft(item)
-                    for other in list(inflight):
-                        other.cancel()
-                        queue.appendleft(inflight.pop(other))
-                    break
+                    continue
                 except BiliError:
                     tags = []   # 其他可预期错误按“无标签”处理，不影响整体匹配
                 if any(needle in tag.casefold() for tag in tags):
@@ -549,15 +562,15 @@ def _check_tags(client, candidates, needle, matched, progress=None,
                 if progress:
                     progress(done, total)
             if rate_limited is not None:
-                if degraded:
-                    raise rate_limited
-                degraded = True
+                if state is not None:
+                    state["rate_limited"] = str(rate_limited)
+                break
     finally:
         pool.shutdown(wait=True)
 
 
 def tag_matches(client, items, keyword, basic, progress=None, should_stop=None,
-                workers=1):
+                workers=1, state=None):
     keyword = require_keyword(keyword)
     needle = keyword.casefold()
     matched = {item_key(item) for item in basic}
@@ -568,6 +581,7 @@ def tag_matches(client, items, keyword, basic, progress=None, should_stop=None,
             _check_tags(
                 client, candidates, needle, matched,
                 progress=progress, should_stop=should_stop, workers=workers,
+                state=state,
             )
     finally:
         client.flush_tag_cache()
@@ -576,10 +590,17 @@ def tag_matches(client, items, keyword, basic, progress=None, should_stop=None,
 
 def collect_matches(client, folder_id, keyword, progress=None, tags=True,
                     tag_progress=None, confirm_tags=None, should_stop=None,
-                    workers=1):
-    """拉取整个收藏夹后本地匹配标题/UP；可选逐个查询标签。"""
+                    workers=1, scan_limit=0, scan_state=None, tag_state=None):
+    """拉取整个收藏夹后本地匹配标题/UP；可选逐个查询标签。
+
+    scan_limit > 0 时最多扫描这么多视频，达到后自动停止翻页以降低风控风险；
+    scan_state 会带上本次扫描的 scanned/total/truncated 信息。
+    """
     keyword = require_keyword(keyword)
-    items = list(client.iter_media(folder_id, progress=progress, should_stop=should_stop))
+    items = list(client.iter_media(
+        folder_id, progress=progress, should_stop=should_stop,
+        limit=scan_limit, state=scan_state,
+    ))
     basic = basic_matches(items, keyword)
     if not tags:
         return basic
@@ -588,7 +609,7 @@ def collect_matches(client, folder_id, keyword, progress=None, tags=True,
         return basic
     return tag_matches(
         client, items, keyword, basic, progress=tag_progress,
-        should_stop=should_stop, workers=workers,
+        should_stop=should_stop, workers=workers, state=tag_state,
     )
 
 
@@ -665,17 +686,6 @@ def _log_path(log_dir, action):
     return path
 
 
-def _transfer_batch_with_backoff(transfer, batch, src_id, tar_id, attempts=3):
-    """限流/风控时整批指数退避重试；不降级为逐条请求。"""
-    for attempt in range(attempts):
-        try:
-            return transfer(batch, src_id, tar_id)
-        except RateLimitError:
-            if attempt + 1 >= attempts:
-                raise
-            time.sleep((2 ** (attempt + 1)) + random.uniform(0, 1))
-
-
 def _notify(callback, done, total, message):
     if not callback:
         return
@@ -699,7 +709,7 @@ def run_transfer(client, items, src, tar, action="move", log_dir=None, on_progre
         for start in range(0, total, MOVE_BATCH):
             batch = items[start: start + MOVE_BATCH]
             try:
-                _transfer_batch_with_backoff(transfer, batch, src["id"], tar["id"])
+                transfer(batch, src["id"], tar["id"])
             except KeyboardInterrupt:
                 outcome.interrupted = True
                 for item in batch:
@@ -1006,13 +1016,18 @@ def _console_tag_progress(done, total):
         print("  标签匹配 %d/%d" % (done, total))
 
 
-def _collect_for_cli(client, folder_id, keyword, include_tags, tag_workers=TAG_WORKERS):
+def _collect_for_cli(client, folder_id, keyword, include_tags, tag_workers=TAG_WORKERS,
+                     scan_limit=0):
     if include_tags:
         print(
             "标签匹配已开启：标题/UP 未命中的视频会查询标签（%d 线程并发，已缓存的直接跳过）。"
             % tag_workers
         )
-    return collect_matches(
+    if scan_limit:
+        print("扫描上限：%d 个视频（达到后自动停止，避免触发风控）。" % scan_limit)
+    scan_state = {}
+    tag_state = {}
+    items = collect_matches(
         client,
         folder_id,
         keyword,
@@ -1020,7 +1035,32 @@ def _collect_for_cli(client, folder_id, keyword, include_tags, tag_workers=TAG_W
         tags=include_tags,
         tag_progress=_console_tag_progress,
         workers=tag_workers,
+        scan_limit=scan_limit,
+        scan_state=scan_state,
+        tag_state=tag_state,
     )
+    return items, scan_state, tag_state
+
+
+def _print_tag_warning(tag_state):
+    if tag_state and tag_state.get("rate_limited"):
+        print(
+            "查询标签时触发限流，已立即停止，剩余视频未匹配，结果可能不完整。"
+            "请等待 30~60 分钟后再试。"
+        )
+
+
+def _print_scan_warning(scan_state, scan_limit):
+    if scan_state and scan_state.get("truncated"):
+        print(
+            "已达到扫描上限 %d 个视频，仅扫描了前 %d 个（收藏夹共约 %s 个），"
+            "匹配结果可能不完整。可增大 --scan-limit，或设为 0 取消限制。"
+            % (
+                scan_limit,
+                scan_state.get("scanned") or 0,
+                scan_state.get("total") or "?",
+            )
+        )
 
 
 def cmd_search(args):
@@ -1031,7 +1071,14 @@ def cmd_search(args):
     folder = resolve_folder(folders, args.folder)
     print("在收藏夹“%s”(id=%s) 中搜索关键字：%s" % (folder["title"], folder["id"], keyword))
 
-    items = _collect_for_cli(client, folder["id"], keyword, not args.no_tags, args.tag_workers)
+    scan_client = BiliClient("", read_delay=args.read_delay) if args.guest else client
+    items, scan_state, tag_state = _collect_for_cli(
+        scan_client, folder["id"], keyword, not args.no_tags, args.tag_workers, args.scan_limit
+    )
+    _print_scan_warning(scan_state, args.scan_limit)
+    _print_tag_warning(tag_state)
+    if args.guest and (scan_state.get("scanned") or 0) == 0 and (folder.get("count") or 0) > 0:
+        print("游客身份没有读到收藏夹内容，收藏夹可能不是公开的；请设为公开或去掉 --guest。")
     if not items:
         print("没有匹配的视频。")
         return
@@ -1055,7 +1102,14 @@ def _cmd_transfer(args, action):
     print("关键字：%s" % keyword)
     print("操作：%s" % ("复制（源收藏夹保留）" if action == "copy" else "移动"))
 
-    items = _collect_for_cli(client, src["id"], keyword, not args.no_tags, args.tag_workers)
+    scan_client = BiliClient("", read_delay=args.read_delay) if args.guest else client
+    items, scan_state, tag_state = _collect_for_cli(
+        scan_client, src["id"], keyword, not args.no_tags, args.tag_workers, args.scan_limit
+    )
+    _print_scan_warning(scan_state, args.scan_limit)
+    _print_tag_warning(tag_state)
+    if args.guest and (scan_state.get("scanned") or 0) == 0 and (src.get("count") or 0) > 0:
+        print("游客身份没有读到收藏夹内容，收藏夹可能不是公开的；请设为公开或去掉 --guest。")
     if not items:
         print("没有匹配的视频。")
         return
@@ -1190,6 +1244,10 @@ def _add_tag_arguments(parser):
                         help="只读请求（翻页、查标签）的间隔秒数（默认 %.2f）" % READ_DELAY)
     parser.add_argument("--tag-workers", type=non_negative_int, default=TAG_WORKERS,
                         help="并发查标签的线程数，1 表示串行（默认 %d）" % TAG_WORKERS)
+    parser.add_argument("--scan-limit", type=non_negative_int, default=0,
+                        help="最多扫描多少个视频，达到后自动停止以避免触发风控；0 表示不限（默认 0）")
+    parser.add_argument("--guest", action="store_true",
+                        help="只读请求（翻页、查标签）使用游客身份，需收藏夹公开；移动/复制仍用登录身份")
 
 
 def _add_transfer_arguments(parser, action):

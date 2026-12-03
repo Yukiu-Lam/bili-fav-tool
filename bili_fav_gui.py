@@ -115,6 +115,37 @@ class App:
             opts, text="并发查询标签（%d 线程，可能触发限流）" % core.TAG_WORKERS,
             variable=self.tag_workers_var,
         ).pack(side="left", padx=(16, 0))
+        ttk.Label(opts, text="扫描上限").pack(side="left", padx=(16, 0))
+        self.scan_limit_var = tk.StringVar(value="0")
+        self.scan_spin = ttk.Spinbox(
+            opts, from_=0, to=100000, increment=100, width=8,
+            textvariable=self.scan_limit_var,
+        )
+        self.scan_spin.pack(side="left", padx=(4, 0))
+        ttk.Label(
+            opts, text="个（0=不限，达到后自动停止，避免触发风控）", foreground="#666"
+        ).pack(side="left")
+
+        delay_frame = ttk.Frame(config)
+        delay_frame.grid(row=4, column=0, columnspan=4, sticky="w", pady=(8, 0))
+        ttk.Label(delay_frame, text="只读间隔").pack(side="left")
+        self.read_delay_var = tk.StringVar(value=str(core.READ_DELAY))
+        self.read_delay_spin = ttk.Spinbox(
+            delay_frame, from_=0.1, to=10, increment=0.1, width=6,
+            textvariable=self.read_delay_var,
+        )
+        self.read_delay_spin.pack(side="left", padx=(4, 0))
+        ttk.Label(
+            delay_frame,
+            text="秒/次（翻页、查标签；0.3 约 3.3 次/秒，0.6 约 1.7 次/秒）",
+            foreground="#666",
+        ).pack(side="left", padx=(4, 0))
+        self.guest_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            delay_frame,
+            text="扫描使用游客身份（需公开收藏夹，写操作仍用登录身份）",
+            variable=self.guest_var,
+        ).pack(side="left", padx=(16, 0))
 
         ttk.Label(config, text="操作方式").grid(row=2, column=0, sticky="w", padx=(0, 6), pady=(8, 0))
         self.mode_var = tk.StringVar(value="move")
@@ -215,6 +246,7 @@ class App:
         else:
             self.btn_cancel.config(state="disabled")
         self.keyword_entry.config(state=state)
+        self.scan_spin.config(state=state)
         combo_state = "disabled" if busy else "readonly"
         self.src_combo.config(state=combo_state)
         self.tar_combo.config(state=combo_state)
@@ -578,29 +610,68 @@ class App:
         if not src:
             messagebox.showwarning("提示", "请选择源收藏夹。", parent=self.root)
             return
+        try:
+            scan_limit = int(self.scan_limit_var.get().strip() or "0")
+        except ValueError:
+            messagebox.showwarning("提示", "扫描上限必须是整数。", parent=self.root)
+            return
+        if scan_limit < 0:
+            messagebox.showwarning("提示", "扫描上限不能为负数。", parent=self.root)
+            return
+        try:
+            read_delay = float(self.read_delay_var.get().strip() or core.READ_DELAY)
+        except ValueError:
+            messagebox.showwarning("提示", "只读间隔必须是数字。", parent=self.root)
+            return
+        if not 0.1 <= read_delay <= 10:
+            messagebox.showwarning("提示", "只读间隔需在 0.1~10 秒之间。", parent=self.root)
+            return
 
         self._clear_results()
         self._set_busy(True, "正在扫描“%s”…" % keyword, cancellable=True)
         client = self.client
+        client.read_delay = read_delay
+        guest_mode = self.guest_var.get()
+        scan_client = core.BiliClient("", read_delay=read_delay) if guest_mode else client
         folder_id = src["id"]
         include_tags = self.tags_var.get()
         tag_workers = core.TAG_WORKERS if self.tag_workers_var.get() else 1
         cancel = self.cancel_event
+        scan_state = {}
+        tag_state = {}
 
         def scan_progress(seen, total):
             self._post(self._set_status, "正在扫描 %d/%s…" % (seen, total or "?"))
 
         def scan():
-            return list(client.iter_media(
-                folder_id, progress=scan_progress, should_stop=cancel.is_set
+            return list(scan_client.iter_media(
+                folder_id, progress=scan_progress, should_stop=cancel.is_set,
+                limit=scan_limit, state=scan_state,
             ))
 
         def finish(items):
             self._populate(items)
+            notes = []
+            if tag_state.get("rate_limited"):
+                notes.append("查询标签时触发限流，已立即停止，结果可能不完整")
+            if guest_mode and (scan_state.get("scanned") or 0) == 0 and (src.get("count") or 0) > 0:
+                notes.append("游客身份没有读到收藏夹内容，收藏夹可能不是公开的；请设为公开或关闭游客模式")
+            if scan_state.get("truncated"):
+                notes.append(
+                    "已达到扫描上限 %d，仅扫描前 %d 个（共约 %s 个），结果可能不完整"
+                    % (
+                        scan_limit,
+                        scan_state.get("scanned") or 0,
+                        scan_state.get("total") or "?",
+                    )
+                )
+            note = "".join("；" + text for text in notes)
             if cancel.is_set():
-                self._set_busy(False, "已取消，仅显示已完成的 %d 个匹配" % len(items))
+                self._set_busy(False, "已取消，仅显示已完成的 %d 个匹配%s" % (len(items), note))
             else:
-                self._set_busy(False, "在“%s”中匹配到 %d 个视频" % (src["title"], len(items)))
+                self._set_busy(
+                    False, "在“%s”中匹配到 %d 个视频%s" % (src["title"], len(items), note)
+                )
 
         def scanned(items):
             if cancel.is_set():
@@ -609,7 +680,7 @@ class App:
             basic = core.basic_matches(items, keyword)
             pending = core.tag_candidates(items, keyword, basic) if include_tags else []
             if pending:
-                seconds = int(len(pending) * max(client.read_delay, 0.05) + 1)
+                seconds = int(len(pending) * max(scan_client.read_delay, 0.05) + 1)
                 if seconds < 120:
                     duration = "%d 秒" % seconds
                 else:
@@ -629,8 +700,9 @@ class App:
 
                     def tag_work():
                         return core.tag_matches(
-                            client, items, keyword, basic, progress=tag_progress,
+                            scan_client, items, keyword, basic, progress=tag_progress,
                             should_stop=cancel.is_set, workers=tag_workers,
+                            state=tag_state,
                         )
 
                     self.run_async(tag_work, finish)
