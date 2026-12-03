@@ -196,11 +196,16 @@ class BiliClient:
                     raw = response.read()
             except urllib.error.HTTPError as exc:
                 if exc.code == 412:
-                    raise RateLimitError("请求触发风控校验（HTTP 412），请稍后再试")
+                    raise RateLimitError(
+                        "请求触发风控（HTTP 412）：当前 IP 或账号可能处于该接口的风控窗口，"
+                        "调大请求间隔通常无效；请停止请求数小时后再试，或更换网络。"
+                    )
                 if exc.code == 429:
                     raise RateLimitError("请求过于频繁（HTTP 429），请稍后再试")
                 if exc.code == 403:
-                    raise RateLimitError("请求被拒绝（HTTP 403），可能触发风控")
+                    raise RateLimitError(
+                        "请求被拒绝（HTTP 403），可能触发风控，或无权访问（例如收藏夹未公开）"
+                    )
                 if 500 <= exc.code < 600:
                     last_error = "HTTP %s" % exc.code
                     if attempt + 1 < attempts:
@@ -243,7 +248,15 @@ class BiliClient:
                     % (code, message)
                 )
             if code in RATE_LIMIT_CODES:
-                raise RateLimitError("请求被限流或风控拦截（code=%s）：%s" % (code, message))
+                if code == -412:
+                    raise RateLimitError(
+                        "请求被风控拦截（code=-412）：当前 IP 或账号可能处于该接口的风控窗口，"
+                        "调大请求间隔通常无效；请停止请求数小时后再试，或更换网络。"
+                    )
+                raise RateLimitError(
+                    "请求被限流（code=%s）：%s。请等待一段时间，并调大 --read-delay 后重试。"
+                    % (code, message)
+                )
             raise ApiError(code, message)
         return payload.get("data")
 
